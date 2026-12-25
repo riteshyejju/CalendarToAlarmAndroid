@@ -12,11 +12,15 @@ import java.util.concurrent.TimeUnit
 class CalendarRepository(private val context: Context) {
 
     fun requestImmediateSync() {
-        val extras = Bundle().apply {
-            putBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, true)
-            putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
+        try {
+            val extras = Bundle().apply {
+                putBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, true)
+                putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
+            }
+            ContentResolver.requestSync(null, CalendarContract.AUTHORITY, extras)
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
         }
-        ContentResolver.requestSync(null, CalendarContract.AUTHORITY, extras)
     }
 
     /**
@@ -40,7 +44,8 @@ class CalendarRepository(private val context: Context) {
             CalendarContract.Instances.ALL_DAY,
             CalendarContract.Instances.SELF_ATTENDEE_STATUS,
             CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
-            CalendarContract.Instances.STATUS
+            CalendarContract.Instances.STATUS,
+            CalendarContract.Instances.VISIBLE
         )
 
         val declined = CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED
@@ -49,6 +54,7 @@ class CalendarRepository(private val context: Context) {
         val selection = buildString {
             append("${CalendarContract.Instances.ALL_DAY} = 0")
             append(" AND ${CalendarContract.Instances.BEGIN} > ?")
+            append(" AND (${CalendarContract.Instances.VISIBLE} IS NULL OR ${CalendarContract.Instances.VISIBLE} = 1)")
             append(" AND (${CalendarContract.Instances.SELF_ATTENDEE_STATUS} IS NULL OR ${CalendarContract.Instances.SELF_ATTENDEE_STATUS} != $declined)")
             append(" AND (${CalendarContract.Instances.STATUS} IS NULL OR ${CalendarContract.Instances.STATUS} != $canceled)")
         }
@@ -57,39 +63,43 @@ class CalendarRepository(private val context: Context) {
 
         val results = mutableListOf<CalendarEventInstance>()
 
-        context.contentResolver.query(
-            builder.build(),
-            projection,
-            selection,
-            selectionArgs,
-            sortOrder
-        )?.use { cursor ->
-            val eventIdIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.EVENT_ID)
-            val titleIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.TITLE)
-            val descIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.DESCRIPTION)
-            val beginIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
-            val endIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.END)
-            val calNameIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_DISPLAY_NAME)
+        try {
+            context.contentResolver.query(
+                builder.build(),
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder
+            )?.use { cursor ->
+                val eventIdIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.EVENT_ID)
+                val titleIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.TITLE)
+                val descIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.DESCRIPTION)
+                val beginIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
+                val endIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.END)
+                val calNameIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_DISPLAY_NAME)
 
-            while (cursor.moveToNext()) {
-                val eventId = cursor.getLong(eventIdIdx)
-                val beginMillis = cursor.getLong(beginIdx)
-                val title = cursor.getString(titleIdx)?.takeIf { it.isNotBlank() } ?: "(Untitled Event)"
-                val description = cursor.getString(descIdx)?.trim().orEmpty()
-                val endMillis = cursor.getLong(endIdx)
-                val calendarName = cursor.getString(calNameIdx).orEmpty()
+                while (cursor.moveToNext()) {
+                    val eventId = cursor.getLong(eventIdIdx)
+                    val beginMillis = cursor.getLong(beginIdx)
+                    val title = cursor.getString(titleIdx)?.takeIf { it.isNotBlank() } ?: "(Untitled Event)"
+                    val description = cursor.getString(descIdx)?.trim().orEmpty()
+                    val endMillis = cursor.getLong(endIdx)
+                    val calendarName = cursor.getString(calNameIdx).orEmpty()
 
-                results.add(
-                    CalendarEventInstance(
-                        eventId = eventId,
-                        title = title,
-                        description = description,
-                        beginMillis = beginMillis,
-                        endMillis = endMillis,
-                        calendarDisplayName = calendarName
+                    results.add(
+                        CalendarEventInstance(
+                            eventId = eventId,
+                            title = title,
+                            description = description,
+                            beginMillis = beginMillis,
+                            endMillis = endMillis,
+                            calendarDisplayName = calendarName
+                        )
                     )
-                )
+                }
             }
+        } catch (_: SecurityException) {
+            return emptyList()
         }
         return results
     }

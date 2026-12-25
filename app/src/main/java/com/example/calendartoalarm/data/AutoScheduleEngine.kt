@@ -38,31 +38,30 @@ class AutoScheduleEngine(private val context: Context) {
         val activeKeys = upcomingEvents.map { it.instanceKey }.toSet()
 
         // Active Reconciliation across the full lookahead window:
-        // Cancel pending handoffs and remove alarms for events deleted, declined, or rescheduled
+        // Cancel pending handoffs and remove alarms for events deleted, declined, hidden, or rescheduled.
+        // Also clear unreviewed auto-defaults beyond windowEndMillis when lookahead is narrowed (e.g. 1y -> 6m).
         val windowEndMillis = now + TimeUnit.DAYS.toMillis(activeLookaheadDays)
         for (stored in store.getAlarms()) {
-            if (!stored.pushedToSystemClock && stored.eventStartMillis <= windowEndMillis) {
-                if (stored.instanceKey !in activeKeys) {
-                    scheduler.cancelPendingHandoff(stored.alarmId)
-                    store.removeAlarmById(stored.alarmId)
-                }
+            if (stored.pushedToSystemClock) continue
+            val removedInWindow = stored.eventStartMillis <= windowEndMillis && stored.instanceKey !in activeKeys
+            val unreviewedOutsideWindow = !stored.isReviewedByUser && stored.eventStartMillis > windowEndMillis
+            if (removedInWindow || unreviewedOutsideWindow) {
+                scheduler.cancelPendingHandoff(stored.alarmId)
+                store.removeAlarmById(stored.alarmId)
             }
         }
 
         // Auto-create default alarms for newly discovered events across the entire horizon
+        val seenKeys = existingByKey.keys.toMutableSet()
         val newAlarms = mutableListOf<ScheduledAlarm>()
         for (event in upcomingEvents) {
             if (event.instanceKey in skippedKeys) continue
-            if (event.instanceKey in existingByKey) continue
+            if (!seenKeys.add(event.instanceKey)) continue
 
             val triggerAt = AlarmTiming.computeTriggerMillis(event.beginMillis, defaultMinutesBefore)
             if (triggerAt <= now) continue
 
-            val defaultDesc = if (event.description.isNotBlank()) {
-                "${event.title} - ${event.description}"
-            } else {
-                event.title
-            }
+            val defaultDesc = AlarmTiming.formatDefaultAlarmDescription(event.title, event.beginMillis)
 
             val autoAlarm = ScheduledAlarm(
                 alarmId = AlarmTiming.stableAlarmId(event.instanceKey),
@@ -92,10 +91,18 @@ class AutoScheduleEngine(private val context: Context) {
             .filter { AlarmTiming.isWithinActiveOsHorizon(AlarmTiming.computeHandoffMillis(it.triggerAtMillis), now) }
             .take(AlarmTiming.MAX_ACTIVE_OS_ALARMS)
 
+        var imminentIndex = 0
         for (alarm in upcomingAlarmsWithinHorizon) {
+            val isImminent = AlarmTiming.computeHandoffMillis(alarm.triggerAtMillis) <= now
+            val staggerOffset = if (isImminent) {
+                imminentIndex++ * AlarmTiming.IMMINENT_STAGGER_MILLIS
+            } else {
+                0L
+            }
             scheduler.scheduleOrHandoff(
                 alarm = alarm,
-                allowImmediateClockLaunch = false
+                allowImmediateClockLaunch = false,
+                staggerOffsetMillis = staggerOffset
             )
         }
     }

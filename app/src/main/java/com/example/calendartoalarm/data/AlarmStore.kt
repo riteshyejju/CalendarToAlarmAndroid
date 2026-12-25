@@ -1,13 +1,16 @@
 package com.example.calendartoalarm.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.example.calendartoalarm.model.AlarmTiming
 import com.example.calendartoalarm.model.ScheduledAlarm
 import org.json.JSONArray
 import org.json.JSONObject
 
-class AlarmStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class AlarmStore internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    )
 
     fun getLookaheadDays(): Long = synchronized(LOCK) {
         prefs.getLong(KEY_LOOKAHEAD_DAYS, AlarmTiming.DEFAULT_LOOKAHEAD_DAYS)
@@ -49,13 +52,29 @@ class AlarmStore(context: Context) {
     }
 
     /**
-     * Batch-skips all scheduled alarms sharing the same eventId prefix ("${eventId}_*").
+     * Batch-skips only the specified un-pushed alarm instanceKeys.
+     * Leaves already-reviewed occurrences not in instanceKeys and already-pushed Clock alarms intact.
+     */
+    fun removeAlarmsByKeysAndMarkSkipped(instanceKeys: Set<String>): List<ScheduledAlarm> = synchronized(LOCK) {
+        val all = readAlarmsInternal()
+        val (matching, remaining) = all.partition { it.instanceKey in instanceKeys && !it.pushedToSystemClock }
+        val updatedSkipped = (prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()).toMutableSet()
+        updatedSkipped.addAll(instanceKeys)
+        matching.forEach { updatedSkipped.add(it.instanceKey) }
+        writeAlarmsInternal(remaining)
+        prefs.edit().putStringSet(KEY_SKIPPED, updatedSkipped).apply()
+        matching
+    }
+
+    /**
+     * Batch-skips all un-pushed scheduled alarms sharing the same eventId prefix ("${eventId}_*").
+     * Leaves alarms already pushed to the system Clock app untouched.
      * Returns the removed alarms so any pending OS handoffs can be cancelled.
      */
     fun removeAlarmsByEventIdAndMarkSkipped(eventId: Long): List<ScheduledAlarm> = synchronized(LOCK) {
         val prefix = "${eventId}_"
         val all = readAlarmsInternal()
-        val (matching, remaining) = all.partition { it.instanceKey.startsWith(prefix) }
+        val (matching, remaining) = all.partition { it.instanceKey.startsWith(prefix) && !it.pushedToSystemClock }
         val updatedSkipped = (prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()).toMutableSet()
         matching.forEach { updatedSkipped.add(it.instanceKey) }
         writeAlarmsInternal(remaining)
@@ -66,6 +85,10 @@ class AlarmStore(context: Context) {
     fun removeAlarmById(alarmId: Int) = synchronized(LOCK) {
         val remaining = readAlarmsInternal().filterNot { it.alarmId == alarmId }
         writeAlarmsInternal(remaining)
+    }
+
+    fun findAlarmById(alarmId: Int): ScheduledAlarm? = synchronized(LOCK) {
+        readAlarmsInternal().find { it.alarmId == alarmId }
     }
 
     fun markPushedToSystemClock(alarmId: Int) = synchronized(LOCK) {
@@ -99,25 +122,33 @@ class AlarmStore(context: Context) {
 
     private fun readAlarmsInternal(): List<ScheduledAlarm> {
         val raw = prefs.getString(KEY_ALARMS, "[]") ?: "[]"
-        val arr = JSONArray(raw)
+        val arr = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            return emptyList()
+        }
         val list = mutableListOf<ScheduledAlarm>()
         for (i in 0 until arr.length()) {
-            val obj = arr.getJSONObject(i)
-            list.add(
-                ScheduledAlarm(
-                    alarmId = obj.getInt("alarmId"),
-                    instanceKey = obj.getString("instanceKey"),
-                    eventTitle = obj.getString("eventTitle"),
-                    calendarDisplayName = obj.optString("calendarDisplayName", ""),
-                    eventNotes = obj.optString("eventNotes", ""),
-                    customDescription = obj.getString("customDescription"),
-                    eventStartMillis = obj.getLong("eventStartMillis"),
-                    minutesBefore = obj.getInt("minutesBefore"),
-                    triggerAtMillis = obj.getLong("triggerAtMillis"),
-                    isReviewedByUser = obj.optBoolean("isReviewedByUser", false),
-                    pushedToSystemClock = obj.optBoolean("pushedToSystemClock", false)
+            try {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    ScheduledAlarm(
+                        alarmId = obj.getInt("alarmId"),
+                        instanceKey = obj.getString("instanceKey"),
+                        eventTitle = obj.getString("eventTitle"),
+                        calendarDisplayName = obj.optString("calendarDisplayName", ""),
+                        eventNotes = obj.optString("eventNotes", ""),
+                        customDescription = obj.getString("customDescription"),
+                        eventStartMillis = obj.getLong("eventStartMillis"),
+                        minutesBefore = obj.getInt("minutesBefore"),
+                        triggerAtMillis = obj.getLong("triggerAtMillis"),
+                        isReviewedByUser = obj.optBoolean("isReviewedByUser", false),
+                        pushedToSystemClock = obj.optBoolean("pushedToSystemClock", false)
+                    )
                 )
-            )
+            } catch (_: Exception) {
+                // Skip malformed record rather than crashing the store read
+            }
         }
         return list.sortedBy { it.triggerAtMillis }
     }

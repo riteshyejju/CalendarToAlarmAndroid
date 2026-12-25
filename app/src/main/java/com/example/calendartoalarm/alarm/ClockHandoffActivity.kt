@@ -1,11 +1,16 @@
 package com.example.calendartoalarm.alarm
 
 import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import com.example.calendartoalarm.data.AlarmStore
+import com.example.calendartoalarm.model.AlarmTiming
+import java.util.Calendar
 
 class ClockHandoffActivity : ComponentActivity() {
 
@@ -19,52 +24,78 @@ class ClockHandoffActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
 
-        val alarmId = intent.getIntExtra(EXTRA_ALARM_ID, 0)
-        val triggerAtMillis = intent.getLongExtra(EXTRA_TRIGGER_AT_MILLIS, 0L)
-        val hour = intent.getIntExtra(EXTRA_HOUR, 0)
-        val minute = intent.getIntExtra(EXTRA_MINUTE, 0)
-        val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "Calendar Event"
-
+        val alarmId = intent.getIntExtra(EXTRA_ALARM_ID, -1)
+        val nm = getSystemService(NotificationManager::class.java)
         val store = AlarmStore(this)
-        val existingAlarm = store.getAlarms().find { it.alarmId == alarmId }
+        val existingAlarm = store.findAlarmById(alarmId)
 
         // If alarm was canceled/skipped or already pushed to the Clock app, do not dispatch
         if (existingAlarm == null || existingAlarm.pushedToSystemClock) {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.cancel(alarmId)
+            nm?.cancel(alarmId)
             finish()
             return
         }
 
         val now = System.currentTimeMillis()
-
-        if (triggerAtMillis > now) {
-            try {
-                val clockIntent = AlarmScheduler.buildSystemClockIntent(hour, minute, message)
-                startActivity(clockIntent)
-                store.markPushedToSystemClock(alarmId)
-            } catch (_: Exception) {
-            }
-        } else {
+        if (existingAlarm.triggerAtMillis <= now) {
             // Target alarm timestamp already elapsed; remove so it is not set for tomorrow
             store.removeAlarmById(alarmId)
+            nm?.cancel(alarmId)
+            finish()
+            return
         }
 
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.cancel(alarmId)
+        if (!AlarmTiming.canBeHandedOffToSystemClock(existingAlarm.triggerAtMillis, now)) {
+            AlarmScheduler(this).scheduleOrHandoff(
+                alarm = existingAlarm,
+                allowImmediateClockLaunch = false
+            )
+            nm?.cancel(alarmId)
+            finish()
+            return
+        }
+
+        // Compute hour/minute at handoff time in the current local timezone to avoid DST/timezone drift
+        val cal = Calendar.getInstance().apply { timeInMillis = existingAlarm.triggerAtMillis }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val message = existingAlarm.customDescription.ifBlank {
+            AlarmTiming.formatDefaultAlarmDescription(
+                existingAlarm.eventTitle,
+                existingAlarm.eventStartMillis
+            )
+        }
+
+        try {
+            val clockIntent = AlarmScheduler.buildSystemClockIntent(hour, minute, message)
+            startActivity(clockIntent)
+            store.markPushedToSystemClock(alarmId)
+            nm?.cancel(alarmId)
+        } catch (e: ActivityNotFoundException) {
+            Log.e(TAG, "Failed to hand off alarm $alarmId to system Clock app", e)
+            Toast.makeText(
+                applicationContext,
+                "Could not open Clock app to set alarm.",
+                Toast.LENGTH_LONG
+            ).show()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to hand off alarm $alarmId to system Clock app", e)
+            Toast.makeText(
+                applicationContext,
+                "Could not open Clock app to set alarm.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
 
         finish()
     }
 
     companion object {
+        private const val TAG = "ClockHandoffActivity"
         const val EXTRA_ALARM_ID = "extra_alarm_id"
-        const val EXTRA_TRIGGER_AT_MILLIS = "extra_trigger_at_millis"
-        const val EXTRA_HOUR = "extra_hour"
-        const val EXTRA_MINUTE = "extra_minute"
-        const val EXTRA_MESSAGE = "extra_message"
     }
 }

@@ -1,5 +1,9 @@
 package com.example.calendartoalarm.model
 
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 data class CalendarEventInstance(
@@ -33,7 +37,11 @@ object AlarmTiming {
     const val SIX_MONTHS_LOOKAHEAD_DAYS: Long = 180L  // 6 Months
 
     val HANDOFF_LEAD_MILLIS: Long = TimeUnit.HOURS.toMillis(2)
-    const val MIN_DELAY_FOR_UNREVIEWED_MILLIS: Long = 60_000L
+    const val MIN_DELAY_FOR_UNREVIEWED_MILLIS: Long = 2 * 60_000L
+    const val IMMINENT_STAGGER_MILLIS: Long = 8_000L
+    const val PRE_TRIGGER_MIN_BUFFER_MILLIS: Long = 10_000L
+    const val MAX_MINUTES_BEFORE: Int = 10_080 // 7 days
+    val MAX_CLOCK_HANDOFF_WINDOW_MILLIS: Long = TimeUnit.HOURS.toMillis(24)
 
     // Rolling OS registration horizon to prevent exceeding Android's 500-alarm UID limit
     val ALARM_MANAGER_HORIZON_MILLIS: Long = TimeUnit.DAYS.toMillis(30)
@@ -56,10 +64,55 @@ object AlarmTiming {
     }
 
     /**
+     * Computes the AlarmManager wakeup time for handing an alarm off to the system Clock app.
+     * For imminent alarms (< 2h away), waits at least MIN_DELAY_FOR_UNREVIEWED_MILLIS (+ optional
+     * stagger) so review flows are not interrupted, while clamping before triggerAtMillis.
+     */
+    fun computeEffectiveWakeupMillis(
+        triggerAtMillis: Long,
+        now: Long,
+        staggerOffsetMillis: Long = 0L
+    ): Long {
+        val handoffAtMillis = computeHandoffMillis(triggerAtMillis)
+        if (handoffAtMillis > now) {
+            return handoffAtMillis
+        }
+        val desired = now + MIN_DELAY_FOR_UNREVIEWED_MILLIS + staggerOffsetMillis.coerceAtLeast(0L)
+        val latestAllowed = (triggerAtMillis - PRE_TRIGGER_MIN_BUFFER_MILLIS).coerceAtLeast(now + 1_000L)
+        return minOf(desired, latestAllowed).coerceAtMost((triggerAtMillis - 1_000L).coerceAtLeast(now + 1_000L))
+    }
+
+    /**
+     * Checks whether triggerAtMillis is strictly in the future and within the 24-hour window
+     * supported by AlarmClock.ACTION_SET_ALARM (which accepts only hour and minute).
+     */
+    fun canBeHandedOffToSystemClock(triggerAtMillis: Long, now: Long): Boolean {
+        return triggerAtMillis > now && (triggerAtMillis - now) <= MAX_CLOCK_HANDOFF_WINDOW_MILLIS
+    }
+
+    /**
      * Checks whether an alarm handoff timestamp falls within the rolling 30-day OS registration horizon.
      */
     fun isWithinActiveOsHorizon(handoffAtMillis: Long, now: Long): Boolean {
         return handoffAtMillis <= now + ALARM_MANAGER_HORIZON_MILLIS
+    }
+
+    /**
+     * Formats the default alarm description using only the event title (or email subject)
+     * and the exact start time of the event (e.g. "Team Standup - 9:30 AM").
+     */
+    fun formatDefaultAlarmDescription(
+        eventTitle: String,
+        eventStartMillis: Long,
+        locale: Locale = Locale.getDefault(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val cleanTitle = eventTitle.trim().ifBlank { "(Untitled Event)" }
+        val sdf = SimpleDateFormat("h:mm a", locale).apply {
+            this.timeZone = timeZone
+        }
+        val exactTime = sdf.format(Date(eventStartMillis))
+        return "$cleanTitle - $exactTime"
     }
 
     /**
