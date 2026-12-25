@@ -6,9 +6,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.provider.AlarmClock
 import com.example.calendartoalarm.model.AlarmTiming
 import com.example.calendartoalarm.model.ScheduledAlarm
+import com.example.calendartoalarm.ui.MainActivity
 
 class AlarmScheduler(private val context: Context) {
     private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -17,124 +17,144 @@ class AlarmScheduler(private val context: Context) {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
     }
 
-    fun buildClockHandoffActivityIntent(alarmId: Int): Intent {
-        return Intent(context, ClockHandoffActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(ClockHandoffActivity.EXTRA_ALARM_ID, alarmId)
-        }
-    }
-
-    private fun buildHandoffBroadcastIntent(alarmId: Int): Intent {
+    fun buildAlarmTriggerBroadcastIntent(alarmId: Int): Intent {
         return Intent(context, AlarmReceiver::class.java).apply {
-            action = AlarmReceiver.ACTION_HANDOFF_TO_CLOCK
+            action = AlarmReceiver.ACTION_ALARM_TRIGGER
             putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarmId)
         }
     }
 
-    fun scheduleOrHandoff(
+    /**
+     * Registers the alarm directly with AlarmManager.setAlarmClock (or setAndAllowWhileIdle
+     * fallback if exact alarms are disallowed) within the rolling 30-day OS horizon.
+     * Returns true if registered with the OS, or false if expired or queued beyond 30 days.
+     */
+    fun scheduleAlarm(
         alarm: ScheduledAlarm,
-        allowImmediateClockLaunch: Boolean,
-        staggerOffsetMillis: Long = 0L
-    ) {
-        val now = System.currentTimeMillis()
-        if (alarm.triggerAtMillis <= now || alarm.pushedToSystemClock) return
-
-        val handoffAtMillis = AlarmTiming.computeHandoffMillis(alarm.triggerAtMillis)
-
-        if (handoffAtMillis <= now && allowImmediateClockLaunch) {
-            cancelPendingHandoff(alarm.alarmId)
-            launchClockHandoff(alarm)
-            return
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (alarm.triggerAtMillis <= now) {
+            cancelOsAlarmOnly(alarm.alarmId)
+            return false
         }
 
-        // For unreviewed alarms < 2h away, defer handoff so the user can review/skip first,
-        // without exceeding triggerAtMillis.
-        val effectiveWakeupMillis = AlarmTiming.computeEffectiveWakeupMillis(
-            triggerAtMillis = alarm.triggerAtMillis,
-            now = now,
-            staggerOffsetMillis = staggerOffsetMillis
-        )
-
-        // Section 9.2: 30-day rolling OS registration horizon.
-        // Alarms beyond 30 days are safely persisted in AlarmStore and will be promoted into
-        // AlarmManager by AutoScheduleEngine/CalendarSyncWorker as they enter the 30-day window.
-        // This avoids Android's hard limit of 500 active alarms per UID.
-        if (!AlarmTiming.isWithinActiveOsHorizon(effectiveWakeupMillis, now)) {
-            return
+        if (!AlarmTiming.isWithinActiveOsHorizon(alarm.triggerAtMillis, now)) {
+            cancelAlarm(alarm.alarmId)
+            return false
         }
 
-        // Use an explicit internal BroadcastReceiver so Android 10-14+ BAL rules can be handled
-        // reliably with direct launch (when overlay permission is granted) or high-priority
-        // notification + full-screen intent fallback.
         val operationPi = PendingIntent.getBroadcast(
             context,
             alarm.alarmId,
-            buildHandoffBroadcastIntent(alarm.alarmId),
+            buildAlarmTriggerBroadcastIntent(alarm.alarmId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        scheduleExactWakeupSafely(effectiveWakeupMillis, operationPi)
-    }
+        val showIntent = PendingIntent.getActivity(
+            context,
+            alarm.alarmId,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
-    private fun scheduleExactWakeupSafely(triggerAtMillis: Long, operationPi: PendingIntent) {
-        val canExact = canScheduleExactAlarms()
-
-        try {
-            if (canExact) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
-                    operationPi
-                )
-            } else {
+        if (canScheduleExactAlarms()) {
+            try {
+                val alarmClockInfo = AlarmManager.AlarmClockInfo(alarm.triggerAtMillis, showIntent)
+                alarmManager.setAlarmClock(alarmClockInfo, operationPi)
+            } catch (_: SecurityException) {
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
+                    alarm.triggerAtMillis,
                     operationPi
                 )
             }
-        } catch (_: SecurityException) {
+        } else {
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
-                triggerAtMillis,
+                alarm.triggerAtMillis,
                 operationPi
             )
         }
+        return true
     }
 
-    fun cancelPendingHandoff(alarmId: Int) {
-        val operationPi = PendingIntent.getBroadcast(
+    /**
+     * Ensures only the nearest MAX_ACTIVE_OS_ALARMS alarms within the rolling 30-day horizon
+     * are registered in AlarmManager, cancelling any extra OS registrations.
+     */
+    fun rescheduleUpcomingAlarms(
+        alarms: List<ScheduledAlarm>,
+        now: Long = System.currentTimeMillis()
+    ) {
+        val sorted = alarms.sortedBy { it.triggerAtMillis }
+        val activeAlarms = sorted
+            .filter {
+                it.triggerAtMillis > now &&
+                    AlarmTiming.isWithinActiveOsHorizon(it.triggerAtMillis, now)
+            }
+            .take(AlarmTiming.MAX_ACTIVE_OS_ALARMS)
+        val activeIds = activeAlarms.mapTo(mutableSetOf()) { it.alarmId }
+
+        for (alarm in activeAlarms) {
+            scheduleAlarm(alarm, now)
+        }
+
+        for (alarm in sorted) {
+            if (alarm.alarmId !in activeIds) {
+                cancelOsAlarmOnly(alarm.alarmId)
+            }
+        }
+    }
+
+    /**
+     * Cancels any AlarmManager PendingIntent (including legacy v1.0.2 handoff broadcasts)
+     * and any notification associated with alarmId, without touching an active ringing alarm.
+     */
+    fun cancelOsAlarmOnly(alarmId: Int) {
+        val triggerPi = PendingIntent.getBroadcast(
             context,
             alarmId,
-            buildHandoffBroadcastIntent(alarmId),
+            buildAlarmTriggerBroadcastIntent(alarmId),
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )
-        if (operationPi != null) {
-            alarmManager.cancel(operationPi)
-            operationPi.cancel()
+        if (triggerPi != null) {
+            alarmManager.cancel(triggerPi)
+            triggerPi.cancel()
         }
+
+        val legacyHandoffIntent = Intent(context, AlarmReceiver::class.java).apply {
+            action = LEGACY_ACTION_HANDOFF_TO_CLOCK
+            putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarmId)
+        }
+        val legacyPi = PendingIntent.getBroadcast(
+            context,
+            alarmId,
+            legacyHandoffIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (legacyPi != null) {
+            alarmManager.cancel(legacyPi)
+            legacyPi.cancel()
+        }
+
         context.getSystemService(NotificationManager::class.java)?.cancel(alarmId)
     }
 
-    fun cancelPendingHandoffs(alarmIds: Collection<Int>) {
-        alarmIds.forEach { cancelPendingHandoff(it) }
+    fun cancelAlarm(alarmId: Int) {
+        cancelOsAlarmOnly(alarmId)
+        if (AlarmRingingState.activeAlarm.value?.alarmId == alarmId) {
+            AlarmRingingService.stopRinging(context)
+        }
     }
 
-    fun launchClockHandoff(alarm: ScheduledAlarm) {
-        val now = System.currentTimeMillis()
-        if (!AlarmTiming.canBeHandedOffToSystemClock(alarm.triggerAtMillis, now)) return
-        context.startActivity(buildClockHandoffActivityIntent(alarm.alarmId))
+    fun cancelAlarms(alarmIds: Collection<Int>) {
+        alarmIds.forEach { cancelAlarm(it) }
     }
 
     companion object {
-        fun buildSystemClockIntent(hour: Int, minute: Int, message: String): Intent {
-            return Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, hour)
-                putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                putExtra(AlarmClock.EXTRA_MESSAGE, message)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-        }
+        private const val LEGACY_ACTION_HANDOFF_TO_CLOCK =
+            "com.example.calendartoalarm.ACTION_HANDOFF_TO_CLOCK"
     }
 }

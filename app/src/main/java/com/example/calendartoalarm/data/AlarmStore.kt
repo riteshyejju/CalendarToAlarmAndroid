@@ -52,12 +52,11 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
     }
 
     /**
-     * Batch-skips only the specified un-pushed alarm instanceKeys.
-     * Leaves already-reviewed occurrences not in instanceKeys and already-pushed Clock alarms intact.
+     * Batch-skips only the specified alarm instanceKeys.
      */
     fun removeAlarmsByKeysAndMarkSkipped(instanceKeys: Set<String>): List<ScheduledAlarm> = synchronized(LOCK) {
         val all = readAlarmsInternal()
-        val (matching, remaining) = all.partition { it.instanceKey in instanceKeys && !it.pushedToSystemClock }
+        val (matching, remaining) = all.partition { it.instanceKey in instanceKeys }
         val updatedSkipped = (prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()).toMutableSet()
         updatedSkipped.addAll(instanceKeys)
         matching.forEach { updatedSkipped.add(it.instanceKey) }
@@ -67,14 +66,13 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
     }
 
     /**
-     * Batch-skips all un-pushed scheduled alarms sharing the same eventId prefix ("${eventId}_*").
-     * Leaves alarms already pushed to the system Clock app untouched.
-     * Returns the removed alarms so any pending OS handoffs can be cancelled.
+     * Batch-skips all scheduled alarms sharing the same eventId prefix ("${eventId}_*").
+     * Returns the removed alarms so any pending OS alarms can be cancelled.
      */
     fun removeAlarmsByEventIdAndMarkSkipped(eventId: Long): List<ScheduledAlarm> = synchronized(LOCK) {
         val prefix = "${eventId}_"
         val all = readAlarmsInternal()
-        val (matching, remaining) = all.partition { it.instanceKey.startsWith(prefix) && !it.pushedToSystemClock }
+        val (matching, remaining) = all.partition { it.instanceKey.startsWith(prefix) }
         val updatedSkipped = (prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()).toMutableSet()
         matching.forEach { updatedSkipped.add(it.instanceKey) }
         writeAlarmsInternal(remaining)
@@ -91,19 +89,14 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
         readAlarmsInternal().find { it.alarmId == alarmId }
     }
 
-    fun markPushedToSystemClock(alarmId: Int) = synchronized(LOCK) {
-        val updated = readAlarmsInternal().map {
-            if (it.alarmId == alarmId) it.copy(pushedToSystemClock = true) else it
-        }
-        writeAlarmsInternal(updated)
-    }
-
     /**
-     * Removes stored alarms whose eventStartMillis is in the past and prunes skipped_keys
-     * whose encoded beginMillis is in the past.
+     * Removes stored alarms whose eventStartMillis and triggerAtMillis are both in the past
+     * (preserving snoozed alarms waiting to re-ring), and prunes expired skipped_keys.
      */
     fun pruneExpiredAlarms(currentTimeMillis: Long) = synchronized(LOCK) {
-        val activeAlarms = readAlarmsInternal().filter { it.eventStartMillis > currentTimeMillis }
+        val activeAlarms = readAlarmsInternal().filterNot {
+            AlarmTiming.isExpired(it.eventStartMillis, it.triggerAtMillis, currentTimeMillis)
+        }
         writeAlarmsInternal(activeAlarms)
 
         val currentSkipped = prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()
@@ -121,46 +114,103 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
     }
 
     private fun readAlarmsInternal(): List<ScheduledAlarm> {
-        migrateLegacyDescriptionsIfNeeded()
+        migrateLegacyDataIfNeeded()
         return parseAlarmsInternal()
     }
 
-    private fun migrateLegacyDescriptionsIfNeeded() {
-        if (prefs.getInt(KEY_DESC_FORMAT_VERSION, 1) >= CURRENT_DESC_FORMAT_VERSION) {
+    private fun migrateLegacyDataIfNeeded() {
+        val storageVersion = prefs.getInt(KEY_STORAGE_VERSION, 1)
+        if (storageVersion >= CURRENT_STORAGE_VERSION) {
             return
         }
-        val parsed = parseAlarmsInternal()
-        var changed = false
-        val migrated = parsed.map { alarm ->
-            if (alarm.pushedToSystemClock) {
-                alarm
-            } else {
-                val legacyFullBody = if (alarm.eventNotes.isNotBlank()) {
-                    "${alarm.eventTitle} - ${alarm.eventNotes}".trim()
-                } else {
-                    null
-                }
-                val isLegacyMatch = legacyFullBody != null && alarm.customDescription.trim() == legacyFullBody
-                if (!alarm.isReviewedByUser || isLegacyMatch) {
-                    val newDesc = AlarmTiming.formatDefaultAlarmDescription(
-                        alarm.eventTitle,
-                        alarm.eventStartMillis
-                    )
-                    if (newDesc != alarm.customDescription) {
-                        changed = true
-                        alarm.copy(customDescription = newDesc)
-                    } else {
-                        alarm
+        val shouldMigrateDesc = prefs.getInt(KEY_DESC_FORMAT_VERSION, 1) < CURRENT_DESC_FORMAT_VERSION
+
+        val raw = prefs.getString(KEY_ALARMS, "[]") ?: "[]"
+        val arr = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            prefs.edit()
+                .putInt(KEY_DESC_FORMAT_VERSION, CURRENT_DESC_FORMAT_VERSION)
+                .putInt(KEY_STORAGE_VERSION, CURRENT_STORAGE_VERSION)
+                .apply()
+            return
+        }
+
+        val updatedSkipped = (prefs.getStringSet(KEY_SKIPPED, emptySet()) ?: emptySet()).toMutableSet()
+        var skippedChanged = false
+        var alarmsChanged = false
+        val migrated = mutableListOf<ScheduledAlarm>()
+
+        for (i in 0 until arr.length()) {
+            try {
+                val obj = arr.getJSONObject(i)
+                val instanceKey = obj.getString("instanceKey")
+                val wasPushedToSystemClock = obj.optBoolean("pushedToSystemClock", false)
+                if (wasPushedToSystemClock) {
+                    // Exclude alarms already handed off to the external Clock app so they do not double-ring
+                    if (updatedSkipped.add(instanceKey)) {
+                        skippedChanged = true
                     }
-                } else {
-                    alarm
+                    alarmsChanged = true
+                    continue
                 }
+
+                val eventTitle = obj.getString("eventTitle")
+                val eventNotes = obj.optString("eventNotes", "")
+                val eventStartMillis = obj.getLong("eventStartMillis")
+                val isReviewedByUser = obj.optBoolean("isReviewedByUser", false)
+                var customDescription = obj.getString("customDescription")
+
+                if (shouldMigrateDesc) {
+                    val legacyFullBody = if (eventNotes.isNotBlank()) {
+                        "$eventTitle - $eventNotes".trim()
+                    } else {
+                        null
+                    }
+                    val isLegacyMatch = legacyFullBody != null && customDescription.trim() == legacyFullBody
+                    if (!isReviewedByUser || isLegacyMatch) {
+                        val newDesc = AlarmTiming.formatDefaultAlarmDescription(
+                            eventTitle,
+                            eventStartMillis
+                        )
+                        if (newDesc != customDescription) {
+                            customDescription = newDesc
+                            alarmsChanged = true
+                        }
+                    }
+                }
+
+                migrated.add(
+                    ScheduledAlarm(
+                        alarmId = obj.getInt("alarmId"),
+                        instanceKey = instanceKey,
+                        eventTitle = eventTitle,
+                        calendarDisplayName = obj.optString("calendarDisplayName", ""),
+                        eventNotes = eventNotes,
+                        customDescription = customDescription,
+                        eventStartMillis = eventStartMillis,
+                        minutesBefore = obj.getInt("minutesBefore"),
+                        triggerAtMillis = obj.getLong("triggerAtMillis"),
+                        isReviewedByUser = isReviewedByUser,
+                        isSnoozed = obj.optBoolean("isSnoozed", false)
+                    )
+                )
+            } catch (_: Exception) {
+                // Skip malformed record rather than crashing migration
+                alarmsChanged = true
             }
         }
-        if (changed) {
+
+        if (alarmsChanged) {
             writeAlarmsInternal(migrated)
         }
-        prefs.edit().putInt(KEY_DESC_FORMAT_VERSION, CURRENT_DESC_FORMAT_VERSION).apply()
+        val editor = prefs.edit()
+            .putInt(KEY_DESC_FORMAT_VERSION, CURRENT_DESC_FORMAT_VERSION)
+            .putInt(KEY_STORAGE_VERSION, CURRENT_STORAGE_VERSION)
+        if (skippedChanged) {
+            editor.putStringSet(KEY_SKIPPED, updatedSkipped)
+        }
+        editor.apply()
     }
 
     private fun parseAlarmsInternal(): List<ScheduledAlarm> {
@@ -186,7 +236,7 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
                         minutesBefore = obj.getInt("minutesBefore"),
                         triggerAtMillis = obj.getLong("triggerAtMillis"),
                         isReviewedByUser = obj.optBoolean("isReviewedByUser", false),
-                        pushedToSystemClock = obj.optBoolean("pushedToSystemClock", false)
+                        isSnoozed = obj.optBoolean("isSnoozed", false)
                     )
                 )
             } catch (_: Exception) {
@@ -211,7 +261,7 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
                     put("minutesBefore", alarm.minutesBefore)
                     put("triggerAtMillis", alarm.triggerAtMillis)
                     put("isReviewedByUser", alarm.isReviewedByUser)
-                    put("pushedToSystemClock", alarm.pushedToSystemClock)
+                    put("isSnoozed", alarm.isSnoozed)
                 }
             )
         }
@@ -226,5 +276,7 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
         private const val KEY_LOOKAHEAD_DAYS = "lookahead_days"
         private const val KEY_DESC_FORMAT_VERSION = "desc_format_version"
         private const val CURRENT_DESC_FORMAT_VERSION = 2
+        private const val KEY_STORAGE_VERSION = "storage_version"
+        private const val CURRENT_STORAGE_VERSION = 3
     }
 }

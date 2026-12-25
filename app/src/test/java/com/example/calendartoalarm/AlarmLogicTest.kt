@@ -34,54 +34,24 @@ class AlarmLogicTest {
     }
 
     @Test
-    fun computeTriggerAndHandoffMillis_calculatesExactOffsets() {
+    fun computeTriggerAndSnoozeMillis_calculatesExactOffsets() {
         val eventStart = 1_700_000_000_000L
         val trigger20m = AlarmTiming.computeTriggerMillis(eventStart, 20)
         assertEquals(eventStart - 20 * 60_000L, trigger20m)
 
-        val handoff = AlarmTiming.computeHandoffMillis(trigger20m)
-        assertEquals(trigger20m - 2 * 3_600_000L, handoff)
+        val now = 1_700_000_000_000L
+        assertEquals(now + 10 * 60_000L, AlarmTiming.computeSnoozeTriggerMillis(now))
+        assertEquals(now + 5 * 60_000L, AlarmTiming.computeSnoozeTriggerMillis(now, 5))
+        assertEquals(now + 60_000L, AlarmTiming.computeSnoozeTriggerMillis(now, 0))
     }
 
     @Test
-    fun computeEffectiveWakeupMillis_handlesFutureImminentStaggerAndClamping() {
+    fun isExpired_preservesSnoozedAlarmAfterEventStart() {
         val now = 1_700_000_000_000L
-
-        // More than 2h ahead: fires exactly at trigger - 2h
-        val futureTrigger = now + TimeUnit.HOURS.toMillis(5)
-        assertEquals(
-            futureTrigger - AlarmTiming.HANDOFF_LEAD_MILLIS,
-            AlarmTiming.computeEffectiveWakeupMillis(futureTrigger, now)
-        )
-
-        // Imminent (< 2h ahead): waits grace period (+ optional stagger)
-        val imminentTrigger = now + TimeUnit.MINUTES.toMillis(45)
-        assertEquals(
-            now + AlarmTiming.MIN_DELAY_FOR_UNREVIEWED_MILLIS,
-            AlarmTiming.computeEffectiveWakeupMillis(imminentTrigger, now)
-        )
-        assertEquals(
-            now + AlarmTiming.MIN_DELAY_FOR_UNREVIEWED_MILLIS + AlarmTiming.IMMINENT_STAGGER_MILLIS * 2,
-            AlarmTiming.computeEffectiveWakeupMillis(
-                imminentTrigger,
-                now,
-                staggerOffsetMillis = AlarmTiming.IMMINENT_STAGGER_MILLIS * 2
-            )
-        )
-
-        // Very close to trigger: clamps to trigger - PRE_TRIGGER_MIN_BUFFER_MILLIS
-        val verySoonTrigger = now + TimeUnit.SECONDS.toMillis(30)
-        assertEquals(
-            verySoonTrigger - AlarmTiming.PRE_TRIGGER_MIN_BUFFER_MILLIS,
-            AlarmTiming.computeEffectiveWakeupMillis(verySoonTrigger, now)
-        )
-
-        // Almost immediate trigger: stays at least 1s in future without exceeding trigger - 1s
-        val almostNowTrigger = now + 5_000L
-        assertEquals(
-            now + 1_000L,
-            AlarmTiming.computeEffectiveWakeupMillis(almostNowTrigger, now)
-        )
+        assertTrue(AlarmTiming.isExpired(eventStartMillis = now - 5_000L, triggerAtMillis = now - 60_000L, now = now))
+        assertTrue(AlarmTiming.isExpired(eventStartMillis = now, triggerAtMillis = now, now = now))
+        assertFalse(AlarmTiming.isExpired(eventStartMillis = now + 5_000L, triggerAtMillis = now - 10_000L, now = now))
+        assertFalse(AlarmTiming.isExpired(eventStartMillis = now - 5_000L, triggerAtMillis = now + 300_000L, now = now))
     }
 
     @Test
@@ -122,16 +92,6 @@ class AlarmLogicTest {
             timeZone = TimeZone.getTimeZone("UTC")
         )
         assertEquals("Q4 Sync with Alex - 2:30 PM", multilineTitle)
-    }
-
-    @Test
-    fun canBeHandedOffToSystemClock_enforces24HourWindow() {
-        val now = 1_700_000_000_000L
-        assertFalse(AlarmTiming.canBeHandedOffToSystemClock(now - 1_000L, now))
-        assertFalse(AlarmTiming.canBeHandedOffToSystemClock(now, now))
-        assertTrue(AlarmTiming.canBeHandedOffToSystemClock(now + TimeUnit.HOURS.toMillis(1), now))
-        assertTrue(AlarmTiming.canBeHandedOffToSystemClock(now + TimeUnit.HOURS.toMillis(24), now))
-        assertFalse(AlarmTiming.canBeHandedOffToSystemClock(now + TimeUnit.HOURS.toMillis(24) + 1_000L, now))
     }
 
     @Test
@@ -178,12 +138,12 @@ class AlarmLogicTest {
             put("eventTitle", "Team Standup")
             put("calendarDisplayName", "Work")
             put("eventNotes", "Discuss roadmap")
-            put("customDescription", "Team Standup - Discuss roadmap")
+            put("customDescription", "Team Standup - 9:00 AM")
             put("eventStartMillis", 1700000000000L)
             put("minutesBefore", 20)
             put("triggerAtMillis", 1699998800000L)
             put("isReviewedByUser", true)
-            put("pushedToSystemClock", false)
+            put("isSnoozed", true)
         }
 
         val array = JSONArray().apply { put(json) }
@@ -196,10 +156,11 @@ class AlarmLogicTest {
         assertEquals("42_1700000000000", parsed.getString("instanceKey"))
         assertEquals("Team Standup", parsed.getString("eventTitle"))
         assertTrue(parsed.getBoolean("isReviewedByUser"))
+        assertTrue(parsed.getBoolean("isSnoozed"))
     }
 
     @Test
-    fun alarmStore_crudSortingLookupAndLookaheadWork() {
+    fun alarmStore_crudSortingLookupSnoozeAndLookaheadWork() {
         val prefs = InMemorySharedPreferences()
         val store = AlarmStore(prefs)
 
@@ -215,68 +176,81 @@ class AlarmLogicTest {
         val all = store.getAlarms()
         assertEquals(listOf("Earlier", "Later"), all.map { it.eventTitle })
 
-        val updatedEarlier = earlier.copy(minutesBefore = 30, isReviewedByUser = true)
+        val updatedEarlier = earlier.copy(minutesBefore = 30, isReviewedByUser = true, isSnoozed = true)
         store.saveOrUpdateAlarmsBatch(listOf(updatedEarlier))
         assertEquals(30, store.findAlarmById(earlier.alarmId)?.minutesBefore)
         assertTrue(store.findAlarmById(earlier.alarmId)?.isReviewedByUser == true)
-
-        store.markPushedToSystemClock(later.alarmId)
-        assertTrue(store.findAlarmById(later.alarmId)?.pushedToSystemClock == true)
+        assertTrue(store.findAlarmById(earlier.alarmId)?.isSnoozed == true)
+        assertFalse(store.findAlarmById(later.alarmId)?.isSnoozed == true)
         assertNull(store.findAlarmById(999_999))
     }
 
     @Test
-    fun alarmStore_removeByKeysPreservesReviewedAndPushedSeriesOccurrences() {
+    fun alarmStore_removeByKeysRemovesMatchingAndPreservesOthers() {
         val prefs = InMemorySharedPreferences()
         val store = AlarmStore(prefs)
 
         val reviewed = sampleAlarm(eventId = 7L, startMillis = 10_000_000L, isReviewed = true)
         val unreviewed1 = sampleAlarm(eventId = 7L, startMillis = 20_000_000L, isReviewed = false)
         val unreviewed2 = sampleAlarm(eventId = 7L, startMillis = 30_000_000L, isReviewed = false)
-        val pushed = sampleAlarm(eventId = 7L, startMillis = 40_000_000L, pushed = true)
+        val snoozed = sampleAlarm(eventId = 7L, startMillis = 40_000_000L, isSnoozed = true)
 
-        store.saveOrUpdateAlarmsBatch(listOf(reviewed, unreviewed1, unreviewed2, pushed))
+        store.saveOrUpdateAlarmsBatch(listOf(reviewed, unreviewed1, unreviewed2, snoozed))
 
         val removed = store.removeAlarmsByKeysAndMarkSkipped(
-            setOf(unreviewed1.instanceKey, unreviewed2.instanceKey, pushed.instanceKey)
+            setOf(unreviewed1.instanceKey, unreviewed2.instanceKey, snoozed.instanceKey)
         )
-        assertEquals(2, removed.size)
-        assertTrue(store.getSkippedKeys().containsAll(setOf(unreviewed1.instanceKey, unreviewed2.instanceKey)))
+        assertEquals(3, removed.size)
+        assertTrue(
+            store.getSkippedKeys().containsAll(
+                setOf(unreviewed1.instanceKey, unreviewed2.instanceKey, snoozed.instanceKey)
+            )
+        )
 
         val remainingKeys = store.getAlarms().map { it.instanceKey }.toSet()
-        assertEquals(setOf(reviewed.instanceKey, pushed.instanceKey), remainingKeys)
+        assertEquals(setOf(reviewed.instanceKey), remainingKeys)
     }
 
     @Test
-    fun alarmStore_removeByEventIdPreservesPushedAlarms() {
+    fun alarmStore_removeByEventIdRemovesAllMatchingOccurrences() {
         val prefs = InMemorySharedPreferences()
         val store = AlarmStore(prefs)
 
-        val pushed = sampleAlarm(eventId = 55L, startMillis = 10_000_000L, pushed = true)
-        val pending = sampleAlarm(eventId = 55L, startMillis = 20_000_000L, pushed = false)
-        val other = sampleAlarm(eventId = 99L, startMillis = 30_000_000L, pushed = false)
-        store.saveOrUpdateAlarmsBatch(listOf(pushed, pending, other))
+        val snoozed = sampleAlarm(eventId = 55L, startMillis = 10_000_000L, isSnoozed = true)
+        val pending = sampleAlarm(eventId = 55L, startMillis = 20_000_000L, isSnoozed = false)
+        val other = sampleAlarm(eventId = 99L, startMillis = 30_000_000L, isSnoozed = false)
+        store.saveOrUpdateAlarmsBatch(listOf(snoozed, pending, other))
 
         val removed = store.removeAlarmsByEventIdAndMarkSkipped(55L)
-        assertEquals(listOf(pending.instanceKey), removed.map { it.instanceKey })
-        assertEquals(setOf(pushed.instanceKey, other.instanceKey), store.getAlarms().map { it.instanceKey }.toSet())
+        assertEquals(setOf(snoozed.instanceKey, pending.instanceKey), removed.map { it.instanceKey }.toSet())
+        assertEquals(setOf(other.instanceKey), store.getAlarms().map { it.instanceKey }.toSet())
     }
 
     @Test
-    fun alarmStore_pruneExpiredAlarmsAndSkippedKeys() {
+    fun alarmStore_pruneExpiredAlarmsPreservesFutureSnoozesAndPrunesPastSkipped() {
         val prefs = InMemorySharedPreferences()
         val store = AlarmStore(prefs)
         val now = 100_000_000L
 
         val pastAlarm = sampleAlarm(eventId = 1L, startMillis = now - 5_000L)
         val futureAlarm = sampleAlarm(eventId = 2L, startMillis = now + 5_000L)
-        store.saveOrUpdateAlarmsBatch(listOf(pastAlarm, futureAlarm))
+        val snoozedPastEvent = sampleAlarm(
+            eventId = 5L,
+            startMillis = now - 60_000L,
+            isReviewed = true,
+            isSnoozed = true
+        ).copy(triggerAtMillis = now + 300_000L)
+
+        store.saveOrUpdateAlarmsBatch(listOf(pastAlarm, futureAlarm, snoozedPastEvent))
         store.markInstanceSkipped("3_${now - 1_000L}")
         store.markInstanceSkipped("4_${now + 10_000L}")
 
         store.pruneExpiredAlarms(now)
 
-        assertEquals(listOf(futureAlarm.instanceKey), store.getAlarms().map { it.instanceKey })
+        assertEquals(
+            setOf(futureAlarm.instanceKey, snoozedPastEvent.instanceKey),
+            store.getAlarms().map { it.instanceKey }.toSet()
+        )
         assertEquals(setOf("4_${now + 10_000L}"), store.getSkippedKeys())
     }
 
@@ -292,12 +266,13 @@ class AlarmLogicTest {
     }
 
     @Test
-    fun alarmStore_migratesLegacyFullBodyDescriptionsOnce() {
+    fun alarmStore_migratesLegacyDescriptionsAndSkipsPushedClockAlarmsOnce() {
         val prefs = InMemorySharedPreferences()
         val eventStart = 1_798_209_000_000L
         val expectedDesc = AlarmTiming.formatDefaultAlarmDescription("Team Sync", eventStart)
         val fullBody = "Long meeting invite body\nwith Zoom link and agenda"
         val legacyCombined = "Team Sync - $fullBody"
+        val pushedKey = "4_${eventStart + 3_000L}"
 
         val legacyArray = JSONArray().apply {
             // 1. Unreviewed legacy alarm with full body -> should migrate
@@ -342,11 +317,11 @@ class AlarmLogicTest {
                     pushed = false
                 )
             )
-            // 4. Already-pushed Clock alarm -> must be preserved
+            // 4. Legacy already-pushed Clock alarm -> must be excluded and marked skipped
             put(
                 legacyAlarmJson(
                     alarmId = 4,
-                    instanceKey = "4_${eventStart + 3_000L}",
+                    instanceKey = pushedKey,
                     title = "Team Sync",
                     notes = fullBody,
                     customDescription = legacyCombined,
@@ -365,8 +340,10 @@ class AlarmLogicTest {
         assertEquals(expectedDesc, migratedById[1]?.customDescription)
         assertEquals(expectedDesc, migratedById[2]?.customDescription)
         assertEquals("Custom wake up", migratedById[3]?.customDescription)
-        assertEquals(legacyCombined, migratedById[4]?.customDescription)
+        assertNull(migratedById[4])
+        assertTrue(store.getSkippedKeys().contains(pushedKey))
         assertEquals(2, prefs.getInt("desc_format_version", 0))
+        assertEquals(3, prefs.getInt("storage_version", 0))
 
         // Subsequent reads after migration must not overwrite future edits
         val customUnreviewed = migratedById.getValue(1).copy(customDescription = "Edited later")
@@ -404,7 +381,7 @@ class AlarmLogicTest {
         title: String = "Event $eventId",
         minutesBefore: Int = 20,
         isReviewed: Boolean = false,
-        pushed: Boolean = false
+        isSnoozed: Boolean = false
     ): ScheduledAlarm {
         val key = "${eventId}_${startMillis}"
         return ScheduledAlarm(
@@ -418,7 +395,7 @@ class AlarmLogicTest {
             minutesBefore = minutesBefore,
             triggerAtMillis = AlarmTiming.computeTriggerMillis(startMillis, minutesBefore),
             isReviewedByUser = isReviewed,
-            pushedToSystemClock = pushed
+            isSnoozed = isSnoozed
         )
     }
 

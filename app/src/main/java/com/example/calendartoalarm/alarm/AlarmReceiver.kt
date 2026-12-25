@@ -1,118 +1,79 @@
 package com.example.calendartoalarm.alarm
 
 import android.Manifest
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import android.provider.Settings
-import androidx.core.app.NotificationCompat
+import android.util.Log
 import androidx.core.content.ContextCompat
-import com.example.calendartoalarm.R
 import com.example.calendartoalarm.data.AlarmStore
-import com.example.calendartoalarm.model.ScheduledAlarm
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.example.calendartoalarm.model.AlarmTiming
 
 class AlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_HANDOFF_TO_CLOCK) return
-
         val alarmId = intent.getIntExtra(EXTRA_ALARM_ID, -1)
+        when (intent.action) {
+            ACTION_ALARM_TRIGGER -> handleAlarmTrigger(context, alarmId)
+            ACTION_DISMISS_ALARM -> {
+                val instanceKey = intent.getStringExtra(EXTRA_INSTANCE_KEY)
+                val isTestAlarm = intent.getBooleanExtra(EXTRA_IS_TEST_ALARM, false)
+                AlarmRingingService.dismissAlarm(context, alarmId, instanceKey, isTestAlarm)
+            }
+            ACTION_SNOOZE_ALARM -> {
+                val snoozeMinutes = intent.getIntExtra(
+                    EXTRA_SNOOZE_MINUTES,
+                    AlarmTiming.DEFAULT_SNOOZE_MINUTES
+                )
+                AlarmRingingService.snoozeAlarm(context, alarmId, snoozeMinutes)
+            }
+        }
+    }
+
+    private fun handleAlarmTrigger(context: Context, alarmId: Int) {
         val store = AlarmStore(context)
         val alarm = store.findAlarmById(alarmId) ?: return
-        if (alarm.pushedToSystemClock) return
-
         val now = System.currentTimeMillis()
-        if (alarm.triggerAtMillis <= now) {
+        if (now - alarm.triggerAtMillis > AlarmTiming.STALE_TRIGGER_MAX_AGE_MILLIS) {
             store.removeAlarmById(alarmId)
             return
         }
 
-        val scheduler = AlarmScheduler(context)
-        val canLaunchDirectly = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-            Settings.canDrawOverlays(context)
-
-        if (canLaunchDirectly) {
-            try {
-                scheduler.launchClockHandoff(alarm)
-                return
-            } catch (_: Exception) {
-                // Fall back to notification with full-screen intent below
-            }
+        try {
+            AlarmRingingService.startRinging(context, alarm)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start AlarmRingingService for alarm $alarmId; posting fallback notification", e)
+            val active = AlarmRingingService.buildActiveFromScheduled(alarm)
+            AlarmRingingState.setActive(active)
+            postFallbackNotification(context, active)
         }
-
-        postHandoffNotification(context, scheduler, alarm)
     }
 
-    private fun postHandoffNotification(
-        context: Context,
-        scheduler: AlarmScheduler,
-        alarm: ScheduledAlarm
-    ) {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        ensureNotificationChannel(nm)
-
+    private fun postFallbackNotification(context: Context, active: ActiveRingingAlarm) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val hasNotifPerm = ContextCompat.checkSelfPermission(
+            val granted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!hasNotifPerm) return
+            if (!granted) return
         }
-
-        val handoffPi = PendingIntent.getActivity(
-            context,
-            alarm.alarmId,
-            scheduler.buildClockHandoffActivityIntent(alarm.alarmId),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val formattedTime = SimpleDateFormat("h:mm a", Locale.getDefault())
-            .format(Date(alarm.triggerAtMillis))
-
-        val builder = NotificationCompat.Builder(context, CHANNEL_CLOCK_HANDOFF)
-            .setSmallIcon(R.drawable.ic_notification_alarm)
-            .setContentTitle("Set Clock Alarm: ${alarm.eventTitle}")
-            .setContentText("Alarm for $formattedTime — tap to add to Clock app")
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true)
-            .setContentIntent(handoffPi)
-            .addAction(0, "Set in Clock App", handoffPi)
-
-        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-            nm.canUseFullScreenIntent()
-        if (canFullScreen) {
-            builder.setFullScreenIntent(handoffPi, true)
-        }
-
-        nm.notify(alarm.alarmId, builder.build())
-    }
-
-    private fun ensureNotificationChannel(nm: NotificationManager) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_CLOCK_HANDOFF,
-                "Alarm Handoff",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Prompts to transfer upcoming calendar alarms into the system Clock app."
-            }
-            nm.createNotificationChannel(channel)
-        }
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val notification = AlarmRingingService.buildRingingNotification(context, active)
+        nm.notify(AlarmRingingService.NOTIFICATION_ID_RINGING, notification)
     }
 
     companion object {
-        const val ACTION_HANDOFF_TO_CLOCK = "com.example.calendartoalarm.ACTION_HANDOFF_TO_CLOCK"
+        private const val TAG = "AlarmReceiver"
+        const val ACTION_ALARM_TRIGGER = "com.example.calendartoalarm.ACTION_ALARM_TRIGGER"
+        const val ACTION_DISMISS_ALARM = "com.example.calendartoalarm.ACTION_DISMISS_ALARM"
+        const val ACTION_SNOOZE_ALARM = "com.example.calendartoalarm.ACTION_SNOOZE_ALARM"
+
         const val EXTRA_ALARM_ID = "extra_alarm_id"
-        const val CHANNEL_CLOCK_HANDOFF = "clock_handoff_channel"
+        const val EXTRA_INSTANCE_KEY = "extra_instance_key"
+        const val EXTRA_IS_TEST_ALARM = "extra_is_test_alarm"
+        const val EXTRA_SNOOZE_MINUTES = "extra_snooze_minutes"
     }
 }

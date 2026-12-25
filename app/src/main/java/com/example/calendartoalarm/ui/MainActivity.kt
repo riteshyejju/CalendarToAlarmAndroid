@@ -1,12 +1,12 @@
 package com.example.calendartoalarm.ui
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.AlarmClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -35,6 +35,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.example.calendartoalarm.alarm.ActiveRingingAlarm
+import com.example.calendartoalarm.alarm.AlarmRingingActivity
+import com.example.calendartoalarm.alarm.AlarmRingingService
+import com.example.calendartoalarm.alarm.AlarmRingingState
 import com.example.calendartoalarm.alarm.AlarmScheduler
 import com.example.calendartoalarm.alarm.CalendarSyncWorker
 import com.example.calendartoalarm.data.AlarmStore
@@ -85,7 +89,11 @@ fun CalendarToAlarmScreen() {
     var isEditingSingleAlarm by remember { mutableStateOf(false) }
     var isSyncing by remember { mutableStateOf(false) }
     var hasCheckedOnce by remember { mutableStateOf(false) }
-    var postHandoffCancelTarget by remember { mutableStateOf<ScheduledAlarm?>(null) }
+
+    val activeRingingAlarm by AlarmRingingState.activeAlarm.collectAsState()
+    LaunchedEffect(activeRingingAlarm) {
+        scheduledAlarms = alarmStore.getAlarms()
+    }
 
     var canExactAlarms by remember { mutableStateOf(alarmScheduler.canScheduleExactAlarms()) }
     var hasNotificationPerm by remember {
@@ -97,8 +105,11 @@ fun CalendarToAlarmScreen() {
                 ) == PackageManager.PERMISSION_GRANTED
         )
     }
-    var canDrawOverlays by remember {
-        mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context))
+    var canFullScreenIntent by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() == true
+        )
     }
 
     val currentReviewAlarm = reviewQueue.firstOrNull()
@@ -132,7 +143,8 @@ fun CalendarToAlarmScreen() {
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-        canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
+        canFullScreenIntent = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() == true
     }
 
     fun refreshAndLoadReviewQueue(
@@ -151,7 +163,7 @@ fun CalendarToAlarmScreen() {
                 }
                 scheduledAlarms = allAlarms
                 if (loadUnreviewedIntoWizard) {
-                    val unreviewed = allAlarms.filter { !it.isReviewedByUser && !it.pushedToSystemClock }
+                    val unreviewed = allAlarms.filter { !it.isReviewedByUser }
                     reviewQueue = unreviewed
                     reviewTotalCount = unreviewed.size
                     reviewProcessedCount = 0
@@ -164,7 +176,7 @@ fun CalendarToAlarmScreen() {
         }
     }
 
-    // Refresh UI on returning to foreground (e.g. from Clock app, handoff, or Settings)
+    // Refresh UI on returning to foreground (e.g. from ringing screen or Settings)
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -174,7 +186,7 @@ fun CalendarToAlarmScreen() {
                 scheduledAlarms = alarms
                 if (isEditingSingleAlarm) {
                     val currentKey = reviewQueue.firstOrNull()?.instanceKey
-                    val refreshed = alarms.find { it.instanceKey == currentKey && !it.pushedToSystemClock }
+                    val refreshed = alarms.find { it.instanceKey == currentKey }
                     if (refreshed != null) {
                         reviewQueue = listOf(refreshed)
                     } else {
@@ -183,7 +195,7 @@ fun CalendarToAlarmScreen() {
                     }
                 } else {
                     val unreviewedByKey = alarms
-                        .filter { !it.isReviewedByUser && !it.pushedToSystemClock }
+                        .filter { !it.isReviewedByUser }
                         .associateBy { it.instanceKey }
                     reviewQueue = reviewQueue.mapNotNull { unreviewedByKey[it.instanceKey] }
                 }
@@ -236,53 +248,6 @@ fun CalendarToAlarmScreen() {
         }
     }
 
-    if (postHandoffCancelTarget != null) {
-        val target = postHandoffCancelTarget!!
-        AlertDialog(
-            onDismissRequest = { postHandoffCancelTarget = null },
-            title = { Text("Alarm Already in Clock App") },
-            text = {
-                Text(
-                    "This alarm (${target.eventTitle}) was already handed off to the Android Clock app. " +
-                        "Android does not allow third-party apps to delete system Clock alarms automatically. " +
-                        "Open the Clock app to turn it off, or remove it from this list."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        alarmStore.removeAlarmAndMarkSkipped(target.instanceKey)
-                        scheduledAlarms = alarmStore.getAlarms()
-                        removeFromReviewQueue(setOf(target.instanceKey), advanceProgress = false)
-                        postHandoffCancelTarget = null
-                        try {
-                            context.startActivity(
-                                Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                }
-                            )
-                        } catch (_: Exception) {
-                        }
-                    }
-                ) {
-                    Text("Open Clock App & Remove")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        alarmStore.removeAlarmAndMarkSkipped(target.instanceKey)
-                        scheduledAlarms = alarmStore.getAlarms()
-                        removeFromReviewQueue(setOf(target.instanceKey), advanceProgress = false)
-                        postHandoffCancelTarget = null
-                    }
-                ) {
-                    Text("Remove From List Only")
-                }
-            }
-        )
-    }
-
     Scaffold { innerPadding ->
         LazyColumn(
             modifier = Modifier
@@ -296,13 +261,27 @@ fun CalendarToAlarmScreen() {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Calendar To Alarm",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val active = AlarmRingingService.startTestRing(context)
+                            context.startActivity(AlarmRingingActivity.buildIntent(context, active))
+                        }
+                    ) {
+                        Text("Test Ring")
+                    }
+                }
                 Text(
-                    text = "Calendar To Alarm",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "New calendar events receive a 20m default alarm. Review 1-by-1 or edit below.",
+                    text = "Events receive a 20m default alarm scheduled directly in this app for any future date.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -386,12 +365,41 @@ fun CalendarToAlarmScreen() {
                 }
             }
 
-            if (!canExactAlarms || !hasNotificationPerm || !canDrawOverlays) {
+            if (activeRingingAlarm != null) {
+                val ringing = activeRingingAlarm!!
                 item {
-                    BackgroundPermissionsBanner(
+                    ActiveRingingBanner(
+                        alarm = ringing,
+                        onOpen = {
+                            context.startActivity(AlarmRingingActivity.buildIntent(context, ringing))
+                        },
+                        onSnooze = {
+                            AlarmRingingService.snoozeAlarm(
+                                context = context,
+                                alarmId = ringing.alarmId,
+                                snoozeMinutes = AlarmTiming.DEFAULT_SNOOZE_MINUTES
+                            )
+                            scheduledAlarms = alarmStore.getAlarms()
+                        },
+                        onDismiss = {
+                            AlarmRingingService.dismissAlarm(
+                                context = context,
+                                alarmId = ringing.alarmId,
+                                instanceKey = ringing.instanceKey,
+                                isTestAlarm = ringing.isTestAlarm
+                            )
+                            scheduledAlarms = alarmStore.getAlarms()
+                        }
+                    )
+                }
+            }
+
+            if (!canExactAlarms || !hasNotificationPerm || !canFullScreenIntent) {
+                item {
+                    AlarmPermissionsBanner(
                         canExactAlarms = canExactAlarms,
                         hasNotificationPerm = hasNotificationPerm,
-                        canDrawOverlays = canDrawOverlays,
+                        canFullScreenIntent = canFullScreenIntent,
                         onRequestExactAlarms = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 try {
@@ -415,20 +423,22 @@ fun CalendarToAlarmScreen() {
                                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
                         },
-                        onRequestOverlay = {
-                            try {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}")
+                        onRequestFullScreenIntent = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
                                     )
-                                )
-                            } catch (_: Exception) {
-                                Toast.makeText(
-                                    context,
-                                    "Enable \"Display over other apps\" in system settings.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                } catch (_: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        "Allow full-screen notifications in system app settings.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
                             }
                         }
                     )
@@ -495,7 +505,8 @@ fun CalendarToAlarmScreen() {
                                             minutesBefore = minutes,
                                             customDescription = occurrenceDesc,
                                             triggerAtMillis = newTrigger,
-                                            isReviewedByUser = true
+                                            isReviewedByUser = true,
+                                            isSnoozed = false
                                         )
                                     } else {
                                         null
@@ -508,33 +519,14 @@ fun CalendarToAlarmScreen() {
                                 }
 
                                 alarmStore.saveOrUpdateAlarmsBatch(updatedBatch)
-                                var launchedImmediate = false
-                                var extraImminentIndex = 0
-                                for (item in updatedBatch) {
-                                    val isImminent = AlarmTiming.computeHandoffMillis(item.triggerAtMillis) <= now
-                                    if (isImminent && !launchedImmediate) {
-                                        launchedImmediate = true
-                                        alarmScheduler.scheduleOrHandoff(item, allowImmediateClockLaunch = true)
-                                    } else {
-                                        val stagger = if (isImminent) {
-                                            extraImminentIndex++ * AlarmTiming.IMMINENT_STAGGER_MILLIS
-                                        } else {
-                                            0L
-                                        }
-                                        alarmScheduler.scheduleOrHandoff(
-                                            item,
-                                            allowImmediateClockLaunch = false,
-                                            staggerOffsetMillis = stagger
-                                        )
-                                    }
-                                }
+                                alarmScheduler.rescheduleUpcomingAlarms(alarmStore.getAlarms(), now)
                                 scheduledAlarms = alarmStore.getAlarms()
 
                                 val seriesKeys = sameSeriesUpcoming.map { it.instanceKey }.toSet()
                                 removeFromReviewQueue(seriesKeys, advanceProgress = true)
                                 Toast.makeText(
                                     context,
-                                    "Saved ${updatedBatch.size} occurrences (${minutes}m before)",
+                                    "Saved ${updatedBatch.size} alarms (${minutes}m before)",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             } else {
@@ -556,26 +548,23 @@ fun CalendarToAlarmScreen() {
                                     minutesBefore = minutes,
                                     customDescription = desc,
                                     triggerAtMillis = newTrigger,
-                                    isReviewedByUser = true
+                                    isReviewedByUser = true,
+                                    isSnoozed = false
                                 )
                                 alarmStore.saveOrUpdateAlarm(updated)
-                                alarmScheduler.scheduleOrHandoff(
-                                    alarm = updated,
-                                    allowImmediateClockLaunch = true
-                                )
+                                val scheduledInOs = alarmScheduler.scheduleAlarm(updated, now)
                                 scheduledAlarms = alarmStore.getAlarms()
                                 removeFromReviewQueue(setOf(currentReviewAlarm.instanceKey), advanceProgress = true)
 
-                                val handoffAtMillis = AlarmTiming.computeHandoffMillis(updated.triggerAtMillis)
-                                val saveMessage = if (handoffAtMillis <= now) {
-                                    "Saved & sending to Clock app (${minutes}m before)"
+                                val saveMessage = if (scheduledInOs) {
+                                    "Alarm set for ${formatDateTime(updated.triggerAtMillis)}"
                                 } else {
-                                    "Saved • Sends to Clock: ${formatDateTime(handoffAtMillis)}"
+                                    "Saved • Auto-activates 30 days before ${formatDateTime(updated.triggerAtMillis)}"
                                 }
                                 Toast.makeText(
                                     context,
                                     saveMessage,
-                                    if (handoffAtMillis <= now) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                                    Toast.LENGTH_LONG
                                 ).show()
                             }
                         },
@@ -584,7 +573,7 @@ fun CalendarToAlarmScreen() {
                                 // Section 9.3: Batch skip only remaining unreviewed occurrences of recurring series
                                 val seriesKeys = sameSeriesUpcoming.map { it.instanceKey }.toSet()
                                 val removed = alarmStore.removeAlarmsByKeysAndMarkSkipped(seriesKeys)
-                                alarmScheduler.cancelPendingHandoffs(removed.map { it.alarmId })
+                                alarmScheduler.cancelAlarms(removed.map { it.alarmId })
                                 scheduledAlarms = alarmStore.getAlarms()
                                 removeFromReviewQueue(seriesKeys, advanceProgress = true)
                                 Toast.makeText(
@@ -593,7 +582,7 @@ fun CalendarToAlarmScreen() {
                                     Toast.LENGTH_SHORT
                                 ).show()
                             } else {
-                                alarmScheduler.cancelPendingHandoff(currentReviewAlarm.alarmId)
+                                alarmScheduler.cancelAlarm(currentReviewAlarm.alarmId)
                                 alarmStore.removeAlarmAndMarkSkipped(currentReviewAlarm.instanceKey)
                                 scheduledAlarms = alarmStore.getAlarms()
                                 removeFromReviewQueue(setOf(currentReviewAlarm.instanceKey), advanceProgress = true)
@@ -630,22 +619,8 @@ fun CalendarToAlarmScreen() {
                 }
             } else {
                 items(scheduledAlarms, key = { it.instanceKey }) { alarm ->
-                    val canSendToClockNow = !alarm.pushedToSystemClock &&
-                        AlarmTiming.canBeHandedOffToSystemClock(
-                            alarm.triggerAtMillis,
-                            System.currentTimeMillis()
-                        )
                     ScheduledAlarmRow(
                         alarm = alarm,
-                        canSendToClockNow = canSendToClockNow,
-                        onSendToClockNow = {
-                            val marked = if (alarm.isReviewedByUser) alarm else alarm.copy(isReviewedByUser = true)
-                            alarmStore.saveOrUpdateAlarm(marked)
-                            alarmScheduler.cancelPendingHandoff(marked.alarmId)
-                            alarmScheduler.launchClockHandoff(marked)
-                            scheduledAlarms = alarmStore.getAlarms()
-                            removeFromReviewQueue(setOf(marked.instanceKey), advanceProgress = false)
-                        },
                         onEdit = {
                             reviewQueue = listOf(alarm)
                             reviewTotalCount = 1
@@ -653,14 +628,10 @@ fun CalendarToAlarmScreen() {
                             isEditingSingleAlarm = true
                         },
                         onCancel = {
-                            if (alarm.pushedToSystemClock) {
-                                postHandoffCancelTarget = alarm
-                            } else {
-                                alarmScheduler.cancelPendingHandoff(alarm.alarmId)
-                                alarmStore.removeAlarmAndMarkSkipped(alarm.instanceKey)
-                                scheduledAlarms = alarmStore.getAlarms()
-                                removeFromReviewQueue(setOf(alarm.instanceKey), advanceProgress = false)
-                            }
+                            alarmScheduler.cancelAlarm(alarm.alarmId)
+                            alarmStore.removeAlarmAndMarkSkipped(alarm.instanceKey)
+                            scheduledAlarms = alarmStore.getAlarms()
+                            removeFromReviewQueue(setOf(alarm.instanceKey), advanceProgress = false)
                         }
                     )
                 }
@@ -670,13 +641,67 @@ fun CalendarToAlarmScreen() {
 }
 
 @Composable
-private fun BackgroundPermissionsBanner(
+private fun ActiveRingingBanner(
+    alarm: ActiveRingingAlarm,
+    onOpen: () -> Unit,
+    onSnooze: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = if (alarm.isTestAlarm) "Test Alarm Ringing" else "Alarm Ringing",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Text(
+                text = alarm.customDescription.ifBlank { alarm.eventTitle },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                OutlinedButton(onClick = onOpen) {
+                    Text("Open")
+                }
+                if (!alarm.isTestAlarm) {
+                    OutlinedButton(onClick = onSnooze) {
+                        Text("Snooze ${AlarmTiming.DEFAULT_SNOOZE_MINUTES}m")
+                    }
+                }
+                Button(
+                    onClick = onDismiss,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Dismiss")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlarmPermissionsBanner(
     canExactAlarms: Boolean,
     hasNotificationPerm: Boolean,
-    canDrawOverlays: Boolean,
+    canFullScreenIntent: Boolean,
     onRequestExactAlarms: () -> Unit,
     onRequestNotifications: () -> Unit,
-    onRequestOverlay: () -> Unit
+    onRequestFullScreenIntent: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -689,13 +714,13 @@ private fun BackgroundPermissionsBanner(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Background Handoff Permissions",
+                text = "Alarm Permissions",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
             if (!canExactAlarms) {
                 Text(
-                    text = "Allow exact alarms so 2-hour Clock handoffs trigger on time.",
+                    text = "Allow exact alarms so your scheduled calendar alarms ring on time.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(onClick = onRequestExactAlarms) {
@@ -704,20 +729,20 @@ private fun BackgroundPermissionsBanner(
             }
             if (!hasNotificationPerm) {
                 Text(
-                    text = "Allow notifications for 1-tap Clock handoff prompts when the screen is unlocked.",
+                    text = "Allow notifications so you see Dismiss & Snooze controls when an alarm rings.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(onClick = onRequestNotifications) {
                     Text("Allow Notifications")
                 }
             }
-            if (!canDrawOverlays) {
+            if (!canFullScreenIntent) {
                 Text(
-                    text = "Optional: allow \"Display over other apps\" for automatic Clock handoff while unlocked. Without it, you'll get a 1-tap notification 2 hours before the alarm.",
+                    text = "Allow full-screen alarm alerts so ringing alarms appear over your lock screen.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                OutlinedButton(onClick = onRequestOverlay) {
-                    Text("Enable Auto-Handoff")
+                OutlinedButton(onClick = onRequestFullScreenIntent) {
+                    Text("Allow Full-Screen Alerts")
                 }
             }
         }
@@ -797,7 +822,7 @@ private fun AlarmReviewCard(
                 OutlinedTextField(
                     value = alarmDescriptionValue,
                     onValueChange = onDescriptionChange,
-                    label = { Text("Alarm description / Clock label") },
+                    label = { Text("Alarm label") },
                     trailingIcon = if (alarmDescriptionValue.text.isNotEmpty()) {
                         {
                             TextButton(onClick = { onDescriptionChange(TextFieldValue("")) }) {
@@ -875,15 +900,18 @@ private fun AlarmReviewCard(
 @Composable
 private fun ScheduledAlarmRow(
     alarm: ScheduledAlarm,
-    canSendToClockNow: Boolean,
-    onSendToClockNow: () -> Unit,
     onEdit: () -> Unit,
     onCancel: () -> Unit
 ) {
     val statusBadge = when {
-        alarm.pushedToSystemClock -> "Sent to Clock App"
-        alarm.isReviewedByUser -> "Reviewed (${alarm.minutesBefore}m before)"
+        alarm.isSnoozed -> "Snoozed"
+        alarm.isReviewedByUser -> "Saved (${alarm.minutesBefore}m before)"
         else -> "Auto-Default (${alarm.minutesBefore}m before)"
+    }
+    val horizonText = if (AlarmTiming.isWithinActiveOsHorizon(alarm.triggerAtMillis, System.currentTimeMillis())) {
+        "Active • Rings directly in this app"
+    } else {
+        "Queued • Auto-activates 30 days before alarm"
     }
 
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -903,19 +931,11 @@ private fun ScheduledAlarmRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary
             )
-            if (!alarm.pushedToSystemClock) {
-                val handoffMillis = AlarmTiming.computeHandoffMillis(alarm.triggerAtMillis)
-                val handoffText = if (handoffMillis > System.currentTimeMillis()) {
-                    "Sends to Clock: ${formatDateTime(handoffMillis)}"
-                } else {
-                    "Ready for Clock handoff"
-                }
-                Text(
-                    text = handoffText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                text = horizonText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             if (alarm.customDescription.isNotBlank()) {
                 Text(
                     text = alarm.customDescription,
@@ -928,18 +948,11 @@ private fun ScheduledAlarmRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                if (canSendToClockNow) {
-                    TextButton(onClick = onSendToClockNow) {
-                        Text("Send to Clock")
-                    }
-                }
-                if (!alarm.pushedToSystemClock) {
-                    TextButton(onClick = onEdit) {
-                        Text("Edit")
-                    }
+                TextButton(onClick = onEdit) {
+                    Text("Edit")
                 }
                 TextButton(onClick = onCancel) {
-                    Text(if (alarm.pushedToSystemClock) "Manage / Remove" else "Cancel")
+                    Text("Cancel")
                 }
             }
         }

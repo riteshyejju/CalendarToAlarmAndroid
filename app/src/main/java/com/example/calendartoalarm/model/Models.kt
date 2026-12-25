@@ -24,24 +24,23 @@ data class ScheduledAlarm(
     val eventTitle: String,
     val calendarDisplayName: String,
     val eventNotes: String,
-    val customDescription: String,   // Label passed to AlarmClock.EXTRA_MESSAGE
+    val customDescription: String,   // Label displayed when the alarm rings
     val eventStartMillis: Long,
     val minutesBefore: Int,          // Lead time in minutes (default 20)
     val triggerAtMillis: Long,       // eventStartMillis - minutesBefore * 60_000L
     val isReviewedByUser: Boolean,   // False for auto-generated default alarms
-    val pushedToSystemClock: Boolean // True once ACTION_SET_ALARM has been dispatched
+    val isSnoozed: Boolean = false   // True while waiting to re-ring after a user snooze
 )
 
 object AlarmTiming {
     const val DEFAULT_LOOKAHEAD_DAYS: Long = 365L     // 1 Year
     const val SIX_MONTHS_LOOKAHEAD_DAYS: Long = 180L  // 6 Months
 
-    val HANDOFF_LEAD_MILLIS: Long = TimeUnit.HOURS.toMillis(2)
-    const val MIN_DELAY_FOR_UNREVIEWED_MILLIS: Long = 2 * 60_000L
-    const val IMMINENT_STAGGER_MILLIS: Long = 8_000L
-    const val PRE_TRIGGER_MIN_BUFFER_MILLIS: Long = 10_000L
     const val MAX_MINUTES_BEFORE: Int = 10_080 // 7 days
-    val MAX_CLOCK_HANDOFF_WINDOW_MILLIS: Long = TimeUnit.HOURS.toMillis(24)
+    const val SHORT_SNOOZE_MINUTES: Int = 5
+    const val DEFAULT_SNOOZE_MINUTES: Int = 10
+    val AUTO_SILENCE_MILLIS: Long = TimeUnit.MINUTES.toMillis(10)
+    val STALE_TRIGGER_MAX_AGE_MILLIS: Long = TimeUnit.HOURS.toMillis(6)
 
     // Rolling OS registration horizon to prevent exceeding Android's 500-alarm UID limit
     val ALARM_MANAGER_HORIZON_MILLIS: Long = TimeUnit.DAYS.toMillis(30)
@@ -59,42 +58,26 @@ object AlarmTiming {
         return eventStartMillis - (minutesBefore * 60_000L)
     }
 
-    fun computeHandoffMillis(triggerAtMillis: Long): Long {
-        return triggerAtMillis - HANDOFF_LEAD_MILLIS
-    }
-
-    /**
-     * Computes the AlarmManager wakeup time for handing an alarm off to the system Clock app.
-     * For imminent alarms (< 2h away), waits at least MIN_DELAY_FOR_UNREVIEWED_MILLIS (+ optional
-     * stagger) so review flows are not interrupted, while clamping before triggerAtMillis.
-     */
-    fun computeEffectiveWakeupMillis(
-        triggerAtMillis: Long,
+    fun computeSnoozeTriggerMillis(
         now: Long,
-        staggerOffsetMillis: Long = 0L
+        snoozeMinutes: Int = DEFAULT_SNOOZE_MINUTES
     ): Long {
-        val handoffAtMillis = computeHandoffMillis(triggerAtMillis)
-        if (handoffAtMillis > now) {
-            return handoffAtMillis
-        }
-        val desired = now + MIN_DELAY_FOR_UNREVIEWED_MILLIS + staggerOffsetMillis.coerceAtLeast(0L)
-        val latestAllowed = (triggerAtMillis - PRE_TRIGGER_MIN_BUFFER_MILLIS).coerceAtLeast(now + 1_000L)
-        return minOf(desired, latestAllowed).coerceAtMost((triggerAtMillis - 1_000L).coerceAtLeast(now + 1_000L))
+        return now + TimeUnit.MINUTES.toMillis(snoozeMinutes.coerceAtLeast(1).toLong())
     }
 
     /**
-     * Checks whether triggerAtMillis is strictly in the future and within the 24-hour window
-     * supported by AlarmClock.ACTION_SET_ALARM (which accepts only hour and minute).
+     * Returns true once both the event start time and the alarm trigger time have passed.
+     * Keeps snoozed alarms alive until their snooze re-ring time elapses.
      */
-    fun canBeHandedOffToSystemClock(triggerAtMillis: Long, now: Long): Boolean {
-        return triggerAtMillis > now && (triggerAtMillis - now) <= MAX_CLOCK_HANDOFF_WINDOW_MILLIS
+    fun isExpired(eventStartMillis: Long, triggerAtMillis: Long, now: Long): Boolean {
+        return maxOf(eventStartMillis, triggerAtMillis) <= now
     }
 
     /**
-     * Checks whether an alarm handoff timestamp falls within the rolling 30-day OS registration horizon.
+     * Checks whether an alarm trigger timestamp falls within the rolling 30-day OS registration horizon.
      */
-    fun isWithinActiveOsHorizon(handoffAtMillis: Long, now: Long): Boolean {
-        return handoffAtMillis <= now + ALARM_MANAGER_HORIZON_MILLIS
+    fun isWithinActiveOsHorizon(triggerAtMillis: Long, now: Long): Boolean {
+        return triggerAtMillis <= now + ALARM_MANAGER_HORIZON_MILLIS
     }
 
     /**

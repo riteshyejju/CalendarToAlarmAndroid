@@ -1,20 +1,22 @@
 # Alarm Package (`com.example.calendartoalarm.alarm`)
 
 ## Purpose
-Coordinates exact timing and deferred execution between Android's `AlarmManager` and the built-in system Clock application (`AlarmClock.ACTION_SET_ALARM`), alongside WorkManager background sync and rolling horizon enforcement.
+Schedules exact alarms directly with Android's `AlarmManager.setAlarmClock` and handles ringing audio, vibration, lockscreen display, snooze, dismiss, and periodic background calendar sync.
 
 ## Files
 * [`AlarmScheduler.kt`](AlarmScheduler.kt):
-  * Schedules exact wakeups via `AlarmManager.setExactAndAllowWhileIdle` at `triggerAtMillis - 2 hours`.
-  * Enforces the 30-day rolling OS horizon (`isWithinActiveOsHorizon`) to prevent hitting Android's 500-alarm per-UID limit.
-  * Builds direct `PendingIntent.getActivity` targeting `ClockHandoffActivity` to bypass Android 10–14 background activity start restrictions.
-  * Provides `cancelPendingHandoffs` for batch cancellations.
-* [`ClockHandoffActivity.kt`](ClockHandoffActivity.kt):
-  * Translucent activity that verifies the alarm is active and not already pushed before dispatching `AlarmClock.ACTION_SET_ALARM`.
-  * Handles lockscreen display permissions (`setShowWhenLocked`, `setTurnScreenOn`) and cancels notification upon completion.
+  * Registers upcoming alarms directly via `AlarmManager.setAlarmClock` (with `setAndAllowWhileIdle` fallback if exact alarms are disallowed).
+  * Enforces the 30-day rolling OS horizon (`MAX_ACTIVE_OS_ALARMS = 100`) to avoid Android's 500-alarm per-UID limit.
+  * Cancels both current trigger alarms and any legacy `ACTION_HANDOFF_TO_CLOCK` broadcasts from older versions.
+* [`AlarmRingingState.kt`](AlarmRingingState.kt):
+  * Holds an in-memory `StateFlow<ActiveRingingAlarm?>` shared between the ringing service, ringing screen, and main UI.
+* [`AlarmRingingService.kt`](AlarmRingingService.kt):
+  * Foreground service (`mediaPlayback`) playing looping audio on `USAGE_ALARM` with ringtone fallback, looping vibration, timed wake lock, auto-silence timeout (10m) with missed-alarm notifications, and Dismiss/Snooze actions.
+* [`AlarmRingingActivity.kt`](AlarmRingingActivity.kt):
+  * Full-screen lockscreen-capable Jetpack Compose alarm UI with prominent Dismiss and Snooze (5m / 10m) controls.
 * [`AlarmReceiver.kt`](AlarmReceiver.kt):
-  * Handles `ACTION_BOOT_COMPLETED` to reschedule active `AlarmManager` handoffs after device reboots.
-  * Supports broadcast handoff fallback (`ACTION_HANDOFF_TO_CLOCK`).
+  * Handles `ACTION_ALARM_TRIGGER`, `ACTION_DISMISS_ALARM`, and `ACTION_SNOOZE_ALARM` broadcasts, with a high-priority notification fallback if starting the foreground service throws.
+* [`BootReceiver.kt`](BootReceiver.kt):
+  * Reschedules active alarms on `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `TIME_SET`, `TIMEZONE_CHANGED`, and `SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`.
 * [`CalendarSyncWorker.kt`](CalendarSyncWorker.kt):
-  * Periodic `CoroutineWorker` running at 1-hour intervals via `WorkManager`.
-  * Triggers immediate calendar sync and auto-schedules defaults across the user's selected lookahead horizon.
+  * Periodic `CoroutineWorker` running at 1-hour intervals via `WorkManager` to sync Google Calendar and reconcile alarms.

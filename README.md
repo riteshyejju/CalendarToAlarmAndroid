@@ -1,6 +1,6 @@
 # Calendar To Alarm (Android)
 
-An Android application written in **Kotlin** and **Jetpack Compose** that reads upcoming events from the device's Google Calendar and schedules corresponding alarms in the native Android Clock application across **6-month (180-day) or 1-year (365-day)** horizons.
+An Android application written in **Kotlin** and **Jetpack Compose** that reads upcoming events from the device's Google Calendar and schedules exact alarms directly inside the app via `AlarmManager.setAlarmClock` across **6-month (180-day) or 1-year (365-day)** horizons.
 
 Developed using the **Elephant-Goldfish Model (EGM)** specification-driven development workflow.
 
@@ -18,18 +18,20 @@ Google Calendar (Cloud)
  AutoScheduleEngine ────► AlarmStore (Full-Horizon SharedPreferences JSON, synchronized)
          │                       │
          ▼                       ▼
-   AlarmScheduler ◄───── MainActivity (1-by-1 Review Wizard & Series-Level Recurrence Batching)
+   AlarmScheduler ◄───── MainActivity (1-by-1 Review Wizard, Series Batching & Test Ring)
          │
-         ├─ [Handoff > 30 days away] ───────► Stored in AlarmStore (Promoted into OS as horizon nears)
+         ├─ [Trigger > 30 days away] ──► Stored in AlarmStore (Auto-activated at 30d)
          │
-         ├─ [Handoff <= 30 days away] ──────► AlarmManager.setExactAndAllowWhileIdle (Max 100 OS alarms)
-         │                                           │
-         │                                           ▼ (At triggerAtMillis - 2 hours)
-         └─ [Handoff <= 2h & user review] ──► ClockHandoffActivity
-                                                     │
-                                                     ▼
-                                      AlarmClock.ACTION_SET_ALARM
-                                      (Native Android Clock App)
+         └─ [Trigger <= 30 days away] ─► AlarmManager.setAlarmClock (Max 100 OS alarms)
+                                                 │
+                                                 ▼ (At exact triggerAtMillis)
+                                           AlarmReceiver
+                                                 │
+                                                 ▼
+                                       AlarmRingingService (Audio + Vibration + Wake Lock)
+                                                 │
+                                                 ▼
+                                       AlarmRingingActivity (Dismiss / Snooze 5m or 10m)
 ```
 
 ## Key Mechanisms
@@ -42,11 +44,11 @@ Google Calendar (Cloud)
 3. **Series-Level Recurrence Batching**:
    - Detects recurring events with multiple occurrences in the review queue.
    - "Apply to all N occurrences" checkbox allows saving or skipping an entire meeting series with a single tap.
-4. **Deferred Native Clock Handoff**:
-   - Events > 2 hours away are held in `AlarmManager` so lead times and descriptions remain fully editable.
-   - At 2 hours before the alarm, the alarm is handed off to Android's built-in Clock app via `AlarmClock.ACTION_SET_ALARM`.
+4. **Built-In Exact Alarm Ringer**:
+   - Schedules alarms for any future date directly inside Calendar To Alarm via `AlarmManager.setAlarmClock` without relying on the external Clock app's 24-hour intent limit.
+   - Rings with looping `USAGE_ALARM` audio, vibration, lockscreen full-screen Dismiss / Snooze (5m / 10m) UI, notification controls, and 10-minute auto-silence with missed-alarm alerts.
 5. **Active Reconciliation**:
-   - Alarms for events deleted, rescheduled, or declined in Google Calendar are automatically canceled and removed.
+   - Alarms for events deleted, rescheduled, or declined in Google Calendar are automatically canceled and removed (while active snoozes are preserved until they ring).
 
 ---
 

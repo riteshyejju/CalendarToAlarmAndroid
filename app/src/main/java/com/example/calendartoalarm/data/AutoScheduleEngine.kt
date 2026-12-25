@@ -38,21 +38,21 @@ class AutoScheduleEngine(private val context: Context) {
         val activeKeys = upcomingEvents.map { it.instanceKey }.toSet()
 
         // Active Reconciliation across the full lookahead window:
-        // Cancel pending handoffs and remove alarms for events deleted, declined, hidden, or rescheduled.
+        // Cancel alarms for events deleted, declined, hidden, or rescheduled (preserving active snoozes).
         // Also clear unreviewed auto-defaults beyond windowEndMillis when lookahead is narrowed (e.g. 1y -> 6m).
         val windowEndMillis = now + TimeUnit.DAYS.toMillis(activeLookaheadDays)
         for (stored in store.getAlarms()) {
-            if (stored.pushedToSystemClock) continue
+            if (stored.isSnoozed && stored.triggerAtMillis > now) continue
             val removedInWindow = stored.eventStartMillis <= windowEndMillis && stored.instanceKey !in activeKeys
             val unreviewedOutsideWindow = !stored.isReviewedByUser && stored.eventStartMillis > windowEndMillis
             if (removedInWindow || unreviewedOutsideWindow) {
-                scheduler.cancelPendingHandoff(stored.alarmId)
+                scheduler.cancelAlarm(stored.alarmId)
                 store.removeAlarmById(stored.alarmId)
             }
         }
 
         // Auto-create default alarms for newly discovered events across the entire horizon,
-        // and refresh unreviewed un-pushed alarms if title, calendar, notes, or default label changed.
+        // and refresh unreviewed non-snoozed alarms if title, calendar, notes, or default label changed.
         val seenInPass = mutableSetOf<String>()
         val alarmsToSave = mutableListOf<ScheduledAlarm>()
         for (event in upcomingEvents) {
@@ -62,7 +62,7 @@ class AutoScheduleEngine(private val context: Context) {
             val expectedDefaultDesc = AlarmTiming.formatDefaultAlarmDescription(event.title, event.beginMillis)
             val existing = existingByKey[event.instanceKey]
             if (existing != null) {
-                if (!existing.isReviewedByUser && !existing.pushedToSystemClock) {
+                if (!existing.isReviewedByUser && !existing.isSnoozed) {
                     if (
                         existing.eventTitle != event.title ||
                         existing.calendarDisplayName != event.calendarDisplayName ||
@@ -96,7 +96,7 @@ class AutoScheduleEngine(private val context: Context) {
                 minutesBefore = defaultMinutesBefore,
                 triggerAtMillis = triggerAt,
                 isReviewedByUser = false,
-                pushedToSystemClock = false
+                isSnoozed = false
             )
             alarmsToSave.add(autoAlarm)
         }
@@ -106,27 +106,8 @@ class AutoScheduleEngine(private val context: Context) {
         }
 
         // Section 9.2: Rolling 30-Day OS Registration Horizon
-        // Ensure that up to the nearest 100 upcoming un-pushed alarms within 30 days
-        // are actively registered in AlarmManager.
-        val upcomingAlarmsWithinHorizon = store.getAlarms()
-            .filter { !it.pushedToSystemClock && it.triggerAtMillis > now }
-            .filter { AlarmTiming.isWithinActiveOsHorizon(AlarmTiming.computeHandoffMillis(it.triggerAtMillis), now) }
-            .take(AlarmTiming.MAX_ACTIVE_OS_ALARMS)
-
-        var imminentIndex = 0
-        for (alarm in upcomingAlarmsWithinHorizon) {
-            val isImminent = AlarmTiming.computeHandoffMillis(alarm.triggerAtMillis) <= now
-            val staggerOffset = if (isImminent) {
-                imminentIndex++ * AlarmTiming.IMMINENT_STAGGER_MILLIS
-            } else {
-                0L
-            }
-            scheduler.scheduleOrHandoff(
-                alarm = alarm,
-                allowImmediateClockLaunch = false,
-                staggerOffsetMillis = staggerOffset
-            )
-        }
+        // Ensure up to the nearest 100 upcoming alarms within 30 days are registered in AlarmManager.
+        scheduler.rescheduleUpcomingAlarms(store.getAlarms(), now)
     }
 
     companion object {
