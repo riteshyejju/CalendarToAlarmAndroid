@@ -121,6 +121,49 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
     }
 
     private fun readAlarmsInternal(): List<ScheduledAlarm> {
+        migrateLegacyDescriptionsIfNeeded()
+        return parseAlarmsInternal()
+    }
+
+    private fun migrateLegacyDescriptionsIfNeeded() {
+        if (prefs.getInt(KEY_DESC_FORMAT_VERSION, 1) >= CURRENT_DESC_FORMAT_VERSION) {
+            return
+        }
+        val parsed = parseAlarmsInternal()
+        var changed = false
+        val migrated = parsed.map { alarm ->
+            if (alarm.pushedToSystemClock) {
+                alarm
+            } else {
+                val legacyFullBody = if (alarm.eventNotes.isNotBlank()) {
+                    "${alarm.eventTitle} - ${alarm.eventNotes}".trim()
+                } else {
+                    null
+                }
+                val isLegacyMatch = legacyFullBody != null && alarm.customDescription.trim() == legacyFullBody
+                if (!alarm.isReviewedByUser || isLegacyMatch) {
+                    val newDesc = AlarmTiming.formatDefaultAlarmDescription(
+                        alarm.eventTitle,
+                        alarm.eventStartMillis
+                    )
+                    if (newDesc != alarm.customDescription) {
+                        changed = true
+                        alarm.copy(customDescription = newDesc)
+                    } else {
+                        alarm
+                    }
+                } else {
+                    alarm
+                }
+            }
+        }
+        if (changed) {
+            writeAlarmsInternal(migrated)
+        }
+        prefs.edit().putInt(KEY_DESC_FORMAT_VERSION, CURRENT_DESC_FORMAT_VERSION).apply()
+    }
+
+    private fun parseAlarmsInternal(): List<ScheduledAlarm> {
         val raw = prefs.getString(KEY_ALARMS, "[]") ?: "[]"
         val arr = try {
             JSONArray(raw)
@@ -181,5 +224,7 @@ class AlarmStore internal constructor(private val prefs: SharedPreferences) {
         private const val KEY_SKIPPED = "skipped_keys"
         private const val KEY_ALARMS = "scheduled_alarms"
         private const val KEY_LOOKAHEAD_DAYS = "lookahead_days"
+        private const val KEY_DESC_FORMAT_VERSION = "desc_format_version"
+        private const val CURRENT_DESC_FORMAT_VERSION = 2
     }
 }

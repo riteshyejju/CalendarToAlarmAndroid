@@ -107,7 +107,7 @@ object AlarmTiming {
         locale: Locale = Locale.getDefault(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): String {
-        val cleanTitle = eventTitle.trim().ifBlank { "(Untitled Event)" }
+        val cleanTitle = eventTitle.replace(Regex("\\s+"), " ").trim().ifBlank { "(Untitled Event)" }
         val sdf = SimpleDateFormat("h:mm a", locale).apply {
             this.timeZone = timeZone
         }

@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +30,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -564,10 +566,16 @@ fun CalendarToAlarmScreen() {
                                 scheduledAlarms = alarmStore.getAlarms()
                                 removeFromReviewQueue(setOf(currentReviewAlarm.instanceKey), advanceProgress = true)
 
+                                val handoffAtMillis = AlarmTiming.computeHandoffMillis(updated.triggerAtMillis)
+                                val saveMessage = if (handoffAtMillis <= now) {
+                                    "Saved & sending to Clock app (${minutes}m before)"
+                                } else {
+                                    "Saved • Sends to Clock: ${formatDateTime(handoffAtMillis)}"
+                                }
                                 Toast.makeText(
                                     context,
-                                    "Saved alarm (${minutes}m before)",
-                                    Toast.LENGTH_SHORT
+                                    saveMessage,
+                                    if (handoffAtMillis <= now) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
                                 ).show()
                             }
                         },
@@ -622,8 +630,22 @@ fun CalendarToAlarmScreen() {
                 }
             } else {
                 items(scheduledAlarms, key = { it.instanceKey }) { alarm ->
+                    val canSendToClockNow = !alarm.pushedToSystemClock &&
+                        AlarmTiming.canBeHandedOffToSystemClock(
+                            alarm.triggerAtMillis,
+                            System.currentTimeMillis()
+                        )
                     ScheduledAlarmRow(
                         alarm = alarm,
+                        canSendToClockNow = canSendToClockNow,
+                        onSendToClockNow = {
+                            val marked = if (alarm.isReviewedByUser) alarm else alarm.copy(isReviewedByUser = true)
+                            alarmStore.saveOrUpdateAlarm(marked)
+                            alarmScheduler.cancelPendingHandoff(marked.alarmId)
+                            alarmScheduler.launchClockHandoff(marked)
+                            scheduledAlarms = alarmStore.getAlarms()
+                            removeFromReviewQueue(setOf(marked.instanceKey), advanceProgress = false)
+                        },
                         onEdit = {
                             reviewQueue = listOf(alarm)
                             reviewTotalCount = 1
@@ -743,9 +765,13 @@ private fun AlarmReviewCard(
                 fontWeight = FontWeight.Medium
             )
             if (alarm.eventNotes.isNotBlank()) {
+                var notesExpanded by remember(alarm.instanceKey) { mutableStateOf(false) }
                 Text(
                     text = "Calendar Notes: ${alarm.eventNotes}",
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (notesExpanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { notesExpanded = !notesExpanded }
                 )
             }
 
@@ -849,6 +875,8 @@ private fun AlarmReviewCard(
 @Composable
 private fun ScheduledAlarmRow(
     alarm: ScheduledAlarm,
+    canSendToClockNow: Boolean,
+    onSendToClockNow: () -> Unit,
     onEdit: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -859,32 +887,52 @@ private fun ScheduledAlarmRow(
     }
 
     Card(modifier = Modifier.fillMaxWidth()) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = alarm.eventTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "Alarm: ${formatDateTime(alarm.triggerAtMillis)} • $statusBadge",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                if (alarm.customDescription.isNotBlank()) {
-                    Text(
-                        text = alarm.customDescription,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+            Text(
+                text = alarm.eventTitle,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Alarm: ${formatDateTime(alarm.triggerAtMillis)} • $statusBadge",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (!alarm.pushedToSystemClock) {
+                val handoffMillis = AlarmTiming.computeHandoffMillis(alarm.triggerAtMillis)
+                val handoffText = if (handoffMillis > System.currentTimeMillis()) {
+                    "Sends to Clock: ${formatDateTime(handoffMillis)}"
+                } else {
+                    "Ready for Clock handoff"
                 }
+                Text(
+                    text = handoffText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            Row {
+            if (alarm.customDescription.isNotBlank()) {
+                Text(
+                    text = alarm.customDescription,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                if (canSendToClockNow) {
+                    TextButton(onClick = onSendToClockNow) {
+                        Text("Send to Clock")
+                    }
+                }
                 if (!alarm.pushedToSystemClock) {
                     TextButton(onClick = onEdit) {
                         Text("Edit")

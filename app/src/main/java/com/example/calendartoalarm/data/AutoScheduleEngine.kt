@@ -51,17 +51,39 @@ class AutoScheduleEngine(private val context: Context) {
             }
         }
 
-        // Auto-create default alarms for newly discovered events across the entire horizon
-        val seenKeys = existingByKey.keys.toMutableSet()
-        val newAlarms = mutableListOf<ScheduledAlarm>()
+        // Auto-create default alarms for newly discovered events across the entire horizon,
+        // and refresh unreviewed un-pushed alarms if title, calendar, notes, or default label changed.
+        val seenInPass = mutableSetOf<String>()
+        val alarmsToSave = mutableListOf<ScheduledAlarm>()
         for (event in upcomingEvents) {
             if (event.instanceKey in skippedKeys) continue
-            if (!seenKeys.add(event.instanceKey)) continue
+            if (!seenInPass.add(event.instanceKey)) continue
+
+            val expectedDefaultDesc = AlarmTiming.formatDefaultAlarmDescription(event.title, event.beginMillis)
+            val existing = existingByKey[event.instanceKey]
+            if (existing != null) {
+                if (!existing.isReviewedByUser && !existing.pushedToSystemClock) {
+                    if (
+                        existing.eventTitle != event.title ||
+                        existing.calendarDisplayName != event.calendarDisplayName ||
+                        existing.eventNotes != event.description ||
+                        existing.customDescription != expectedDefaultDesc
+                    ) {
+                        alarmsToSave.add(
+                            existing.copy(
+                                eventTitle = event.title,
+                                calendarDisplayName = event.calendarDisplayName,
+                                eventNotes = event.description,
+                                customDescription = expectedDefaultDesc
+                            )
+                        )
+                    }
+                }
+                continue
+            }
 
             val triggerAt = AlarmTiming.computeTriggerMillis(event.beginMillis, defaultMinutesBefore)
             if (triggerAt <= now) continue
-
-            val defaultDesc = AlarmTiming.formatDefaultAlarmDescription(event.title, event.beginMillis)
 
             val autoAlarm = ScheduledAlarm(
                 alarmId = AlarmTiming.stableAlarmId(event.instanceKey),
@@ -69,18 +91,18 @@ class AutoScheduleEngine(private val context: Context) {
                 eventTitle = event.title,
                 calendarDisplayName = event.calendarDisplayName,
                 eventNotes = event.description,
-                customDescription = defaultDesc,
+                customDescription = expectedDefaultDesc,
                 eventStartMillis = event.beginMillis,
                 minutesBefore = defaultMinutesBefore,
                 triggerAtMillis = triggerAt,
                 isReviewedByUser = false,
                 pushedToSystemClock = false
             )
-            newAlarms.add(autoAlarm)
+            alarmsToSave.add(autoAlarm)
         }
 
-        if (newAlarms.isNotEmpty()) {
-            store.saveOrUpdateAlarmsBatch(newAlarms)
+        if (alarmsToSave.isNotEmpty()) {
+            store.saveOrUpdateAlarmsBatch(alarmsToSave)
         }
 
         // Section 9.2: Rolling 30-Day OS Registration Horizon

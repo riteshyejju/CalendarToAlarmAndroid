@@ -114,6 +114,14 @@ class AlarmLogicTest {
             timeZone = TimeZone.getTimeZone("UTC")
         )
         assertEquals("(Untitled Event) - 2:30 PM", blankTitle)
+
+        val multilineTitle = AlarmTiming.formatDefaultAlarmDescription(
+            eventTitle = "Q4   Sync\nwith\tAlex",
+            eventStartMillis = millis,
+            locale = Locale.US,
+            timeZone = TimeZone.getTimeZone("UTC")
+        )
+        assertEquals("Q4 Sync with Alex - 2:30 PM", multilineTitle)
     }
 
     @Test
@@ -281,6 +289,113 @@ class AlarmLogicTest {
         val result = store.getAlarms()
         assertNotNull(result)
         assertTrue(result.isEmpty())
+    }
+
+    @Test
+    fun alarmStore_migratesLegacyFullBodyDescriptionsOnce() {
+        val prefs = InMemorySharedPreferences()
+        val eventStart = 1_798_209_000_000L
+        val expectedDesc = AlarmTiming.formatDefaultAlarmDescription("Team Sync", eventStart)
+        val fullBody = "Long meeting invite body\nwith Zoom link and agenda"
+        val legacyCombined = "Team Sync - $fullBody"
+
+        val legacyArray = JSONArray().apply {
+            // 1. Unreviewed legacy alarm with full body -> should migrate
+            put(
+                legacyAlarmJson(
+                    alarmId = 1,
+                    instanceKey = "1_$eventStart",
+                    title = "Team Sync",
+                    notes = fullBody,
+                    customDescription = legacyCombined,
+                    eventStartMillis = eventStart,
+                    triggerAtMillis = eventStart - 1_200_000L,
+                    isReviewed = false,
+                    pushed = false
+                )
+            )
+            // 2. Reviewed alarm whose description still equals exact legacy combined body -> should migrate
+            put(
+                legacyAlarmJson(
+                    alarmId = 2,
+                    instanceKey = "2_${eventStart + 1_000L}",
+                    title = "Team Sync",
+                    notes = fullBody,
+                    customDescription = legacyCombined,
+                    eventStartMillis = eventStart,
+                    triggerAtMillis = eventStart - 1_199_000L,
+                    isReviewed = true,
+                    pushed = false
+                )
+            )
+            // 3. Reviewed alarm with custom user label -> must be preserved
+            put(
+                legacyAlarmJson(
+                    alarmId = 3,
+                    instanceKey = "3_${eventStart + 2_000L}",
+                    title = "Team Sync",
+                    notes = fullBody,
+                    customDescription = "Custom wake up",
+                    eventStartMillis = eventStart,
+                    triggerAtMillis = eventStart - 1_198_000L,
+                    isReviewed = true,
+                    pushed = false
+                )
+            )
+            // 4. Already-pushed Clock alarm -> must be preserved
+            put(
+                legacyAlarmJson(
+                    alarmId = 4,
+                    instanceKey = "4_${eventStart + 3_000L}",
+                    title = "Team Sync",
+                    notes = fullBody,
+                    customDescription = legacyCombined,
+                    eventStartMillis = eventStart,
+                    triggerAtMillis = eventStart - 1_197_000L,
+                    isReviewed = false,
+                    pushed = true
+                )
+            )
+        }
+
+        prefs.edit().putString("scheduled_alarms", legacyArray.toString()).apply()
+        val store = AlarmStore(prefs)
+        val migratedById = store.getAlarms().associateBy { it.alarmId }
+
+        assertEquals(expectedDesc, migratedById[1]?.customDescription)
+        assertEquals(expectedDesc, migratedById[2]?.customDescription)
+        assertEquals("Custom wake up", migratedById[3]?.customDescription)
+        assertEquals(legacyCombined, migratedById[4]?.customDescription)
+        assertEquals(2, prefs.getInt("desc_format_version", 0))
+
+        // Subsequent reads after migration must not overwrite future edits
+        val customUnreviewed = migratedById.getValue(1).copy(customDescription = "Edited later")
+        store.saveOrUpdateAlarm(customUnreviewed)
+        assertEquals("Edited later", store.findAlarmById(1)?.customDescription)
+    }
+
+    private fun legacyAlarmJson(
+        alarmId: Int,
+        instanceKey: String,
+        title: String,
+        notes: String,
+        customDescription: String,
+        eventStartMillis: Long,
+        triggerAtMillis: Long,
+        isReviewed: Boolean,
+        pushed: Boolean
+    ): JSONObject = JSONObject().apply {
+        put("alarmId", alarmId)
+        put("instanceKey", instanceKey)
+        put("eventTitle", title)
+        put("calendarDisplayName", "Work")
+        put("eventNotes", notes)
+        put("customDescription", customDescription)
+        put("eventStartMillis", eventStartMillis)
+        put("minutesBefore", 20)
+        put("triggerAtMillis", triggerAtMillis)
+        put("isReviewedByUser", isReviewed)
+        put("pushedToSystemClock", pushed)
     }
 
     private fun sampleAlarm(
