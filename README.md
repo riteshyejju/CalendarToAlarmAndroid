@@ -59,35 +59,69 @@ CalendarToAlarmAndroid/
 ├── settings.gradle.kts
 ├── build.gradle.kts
 ├── gradle.properties
-├── gradle/wrapper/gradle-wrapper.properties
-├── CODING_INSTRUCTIONS.md               # Technical Specification (Sections 1-9)
-├── implementation_readiness_report.md  # EGM Goldfish Review Report
-├── 2026-11-08_DRIFT_REPORT.md          # EGM Drift Verification Report
+├── gradlew / gradlew.bat
+├── gradle/wrapper/
+├── README.md
+├── CONTRIBUTING.md                       # Contribution guide & testing checklist
+├── LICENSE                               # MIT License
 └── app/
     ├── build.gradle.kts
+    ├── proguard-rules.pro
     └── src/
         ├── main/
         │   ├── AndroidManifest.xml
+        │   ├── res/                      # Launcher icons, notification icon, strings
         │   └── java/com/example/calendartoalarm/
-        │       ├── model/              # Domain entities, horizons, & ID/timing arithmetic
-        │       ├── data/               # Calendar provider (180d/365d), storage, and auto-engine
-        │       ├── alarm/              # AlarmManager scheduler, activity, and receiver
-        │       └── ui/                 # Jetpack Compose UI, lookahead chips & series review wizard
+        │       ├── model/                # Domain entities, horizons, & ID/timing arithmetic
+        │       ├── data/                 # Calendar provider (180d/365d), storage, and auto-engine
+        │       ├── alarm/                # setAlarmClock scheduler, ringing service/UI, receivers, sync worker
+        │       └── ui/                   # Jetpack Compose UI, lookahead chips, review wizard & Test Ring
         └── test/
             └── java/com/example/calendartoalarm/
-                └── AlarmLogicTest.kt   # Unit tests for ID hashing, horizons, series, and JSON
+                └── AlarmLogicTest.kt     # JVM unit tests for ID hashing, horizons, snooze, migrations, and JSON
 ```
+
+---
+
+## Permissions & Device Setup
+
+When testing on an Android device (API 26–34+):
+- **Calendar (`READ_CALENDAR`)** — Required to read upcoming synced Google Calendar events.
+- **Exact Alarms (`USE_EXACT_ALARM` / `SCHEDULE_EXACT_ALARM`)** — Required so alarms ring at exact times via `AlarmManager.setAlarmClock`.
+- **Notifications (`POST_NOTIFICATIONS`, Android 13+)** — Shows Dismiss / Snooze controls and missed-alarm alerts.
+- **Full-Screen Alerts (`USE_FULL_SCREEN_INTENT`, Android 14+)** — Allows ringing alarms to appear over the lock screen.
+
+Tap **Test Ring** in the top-right corner of the app to verify audio, vibration, and the full-screen Dismiss screen immediately.
 
 ---
 
 ## Build & Test Instructions
 
-Prerequisites: Android SDK (API 34, Build Tools 34.0.0, JDK 17).
+Prerequisites: **Android SDK** (API 34, Build Tools 34.0.0) and **JDK 17**.
 
 ```bash
-# Verify build
+# Build debug APK
 ./gradlew assembleDebug
 
-# Run unit tests
+# Build minified release APK (app/build/outputs/apk/release/app-release.apk)
+./gradlew assembleRelease
+
+# Run JVM unit tests
 ./gradlew testDebugUnitTest
+
+# Run Android Lint
+./gradlew lintDebug
+
+# Install release APK on a connected device via ADB
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
+
+---
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, architecture guidelines, testing requirements, and pull request instructions.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
