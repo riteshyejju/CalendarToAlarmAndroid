@@ -1,5 +1,9 @@
 package com.example.calendartoalarm.model
 
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 data class CalendarEventInstance(
@@ -20,20 +24,23 @@ data class ScheduledAlarm(
     val eventTitle: String,
     val calendarDisplayName: String,
     val eventNotes: String,
-    val customDescription: String,   // Label passed to AlarmClock.EXTRA_MESSAGE
+    val customDescription: String,   // Label displayed when the alarm rings
     val eventStartMillis: Long,
     val minutesBefore: Int,          // Lead time in minutes (default 20)
     val triggerAtMillis: Long,       // eventStartMillis - minutesBefore * 60_000L
     val isReviewedByUser: Boolean,   // False for auto-generated default alarms
-    val pushedToSystemClock: Boolean // True once ACTION_SET_ALARM has been dispatched
+    val isSnoozed: Boolean = false   // True while waiting to re-ring after a user snooze
 )
 
 object AlarmTiming {
     const val DEFAULT_LOOKAHEAD_DAYS: Long = 365L     // 1 Year
     const val SIX_MONTHS_LOOKAHEAD_DAYS: Long = 180L  // 6 Months
 
-    val HANDOFF_LEAD_MILLIS: Long = TimeUnit.HOURS.toMillis(2)
-    const val MIN_DELAY_FOR_UNREVIEWED_MILLIS: Long = 60_000L
+    const val MAX_MINUTES_BEFORE: Int = 10_080 // 7 days
+    const val SHORT_SNOOZE_MINUTES: Int = 5
+    const val DEFAULT_SNOOZE_MINUTES: Int = 10
+    val AUTO_SILENCE_MILLIS: Long = TimeUnit.MINUTES.toMillis(10)
+    val STALE_TRIGGER_MAX_AGE_MILLIS: Long = TimeUnit.HOURS.toMillis(6)
 
     // Rolling OS registration horizon to prevent exceeding Android's 500-alarm UID limit
     val ALARM_MANAGER_HORIZON_MILLIS: Long = TimeUnit.DAYS.toMillis(30)
@@ -51,15 +58,44 @@ object AlarmTiming {
         return eventStartMillis - (minutesBefore * 60_000L)
     }
 
-    fun computeHandoffMillis(triggerAtMillis: Long): Long {
-        return triggerAtMillis - HANDOFF_LEAD_MILLIS
+    fun computeSnoozeTriggerMillis(
+        now: Long,
+        snoozeMinutes: Int = DEFAULT_SNOOZE_MINUTES
+    ): Long {
+        return now + TimeUnit.MINUTES.toMillis(snoozeMinutes.coerceAtLeast(1).toLong())
     }
 
     /**
-     * Checks whether an alarm handoff timestamp falls within the rolling 30-day OS registration horizon.
+     * Returns true once both the event start time and the alarm trigger time have passed.
+     * Keeps snoozed alarms alive until their snooze re-ring time elapses.
      */
-    fun isWithinActiveOsHorizon(handoffAtMillis: Long, now: Long): Boolean {
-        return handoffAtMillis <= now + ALARM_MANAGER_HORIZON_MILLIS
+    fun isExpired(eventStartMillis: Long, triggerAtMillis: Long, now: Long): Boolean {
+        return maxOf(eventStartMillis, triggerAtMillis) <= now
+    }
+
+    /**
+     * Checks whether an alarm trigger timestamp falls within the rolling 30-day OS registration horizon.
+     */
+    fun isWithinActiveOsHorizon(triggerAtMillis: Long, now: Long): Boolean {
+        return triggerAtMillis <= now + ALARM_MANAGER_HORIZON_MILLIS
+    }
+
+    /**
+     * Formats the default alarm description using only the event title (or email subject)
+     * and the exact start time of the event (e.g. "Team Standup - 9:30 AM").
+     */
+    fun formatDefaultAlarmDescription(
+        eventTitle: String,
+        eventStartMillis: Long,
+        locale: Locale = Locale.getDefault(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val cleanTitle = eventTitle.replace(Regex("\\s+"), " ").trim().ifBlank { "(Untitled Event)" }
+        val sdf = SimpleDateFormat("h:mm a", locale).apply {
+            this.timeZone = timeZone
+        }
+        val exactTime = sdf.format(Date(eventStartMillis))
+        return "$cleanTitle - $exactTime"
     }
 
     /**

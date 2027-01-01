@@ -10,9 +10,9 @@ Manages calendar event ingestion from Android's system `CalendarProvider` across
 * [`AlarmStore.kt`](AlarmStore.kt):
   * Thread-safe JSON storage for `ScheduledAlarm` records, user-skipped `instanceKey` entries, and `lookahead_days` preference.
   * Synchronized across all read-modify-write operations on a process-wide lock.
-  * Supports batch persistence (`saveOrUpdateAlarmsBatch`) and series-level skipping (`removeAlarmsByEventIdAndMarkSkipped`).
-  * Prunes expired past alarms and past skipped keys via `pruneExpiredAlarms`.
+  * Supports batch persistence (`saveOrUpdateAlarmsBatch`), series-level skipping (`removeAlarmsByKeysAndMarkSkipped` / `removeAlarmsByEventIdAndMarkSkipped`), and one-time schema migrations (`v2` short alarm labels, `v3` skipping legacy Clock-handoff entries).
+  * Prunes expired past alarms (while preserving active snoozes) and past skipped keys via `pruneExpiredAlarms`.
 * [`AutoScheduleEngine.kt`](AutoScheduleEngine.kt):
   * Background engine that scans upcoming calendar events across the full horizon and registers default 20-minute lead alarms.
-  * Performs active reconciliation: cancels handoffs and purges alarms for events deleted or rescheduled in Google Calendar.
-  * Manages the rolling 30-day OS registration horizon, registering up to 100 upcoming alarms into `AlarmManager`.
+  * Performs active reconciliation: cancels OS alarms and purges stored alarms for events deleted, declined, hidden, or rescheduled in Google Calendar (while preserving active snoozes).
+  * Manages the rolling 30-day OS registration horizon, registering up to 100 upcoming alarms via `AlarmScheduler.rescheduleUpcomingAlarms`.

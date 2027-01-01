@@ -9,7 +9,9 @@ import androidx.work.WorkerParameters
 import com.example.calendartoalarm.data.AlarmStore
 import com.example.calendartoalarm.data.AutoScheduleEngine
 import com.example.calendartoalarm.data.CalendarRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class CalendarSyncWorker(
@@ -17,7 +19,7 @@ class CalendarSyncWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val repo = CalendarRepository(applicationContext)
         val store = AlarmStore(applicationContext)
         val lookaheadDays = store.getLookaheadDays()
@@ -25,7 +27,7 @@ class CalendarSyncWorker(
         repo.requestImmediateSync()
         delay(2000L)
         AutoScheduleEngine(applicationContext).syncAndAutoScheduleDefaults(lookaheadDays = lookaheadDays)
-        return Result.success()
+        Result.success()
     }
 
     companion object {

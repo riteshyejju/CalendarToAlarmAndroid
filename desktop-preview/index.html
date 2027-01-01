@@ -41,6 +41,10 @@
       background: rgba(255, 255, 255, 0.15);
       border-radius: inherit;
     }
+    input, textarea {
+      user-select: text;
+      -webkit-user-select: text;
+    }
   </style>
 </head>
 <body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col items-center justify-start p-4 sm:p-8">
@@ -83,10 +87,10 @@
       <div class="relative w-[380px] h-[780px] bg-black rounded-[48px] p-3.5 shadow-2xl shadow-indigo-950/50 ring-1 ring-slate-700 border-4 border-slate-800 flex flex-col overflow-hidden">
         
         <!-- Screen Content Container -->
-        <div class="relative w-full h-full bg-[#1C1B1F] text-[#E6E1E5] rounded-[36px] overflow-hidden flex flex-col select-none">
+        <div class="relative w-full h-full bg-[#1C1B1F] text-[#E6E1E5] rounded-[36px] overflow-hidden flex flex-col">
           
           <!-- Android Status Bar -->
-          <div class="h-10 px-6 flex items-center justify-between text-xs text-[#CAC4D0] font-medium z-20 shrink-0">
+          <div class="h-10 px-6 flex items-center justify-between text-xs text-[#CAC4D0] font-medium z-20 shrink-0 select-none">
             <span id="phone-status-time" class="font-mono text-[13px]">9:41</span>
             <!-- Camera Punch Hole -->
             <div class="w-3.5 h-3.5 rounded-full bg-black mx-auto"></div>
@@ -106,10 +110,21 @@
               </div>
             </div>
 
+            <!-- Lookahead Horizon Selector (Section 9.4) -->
+            <div class="mt-2.5 flex items-center gap-2">
+              <span class="text-[11px] font-semibold text-[#CAC4D0]">Lookahead:</span>
+              <button id="chip-365" onclick="setLookaheadDays(365)" class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition">
+                1 Year (365d)
+              </button>
+              <button id="chip-180" onclick="setLookaheadDays(180)" class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition">
+                6 Months (180d)
+              </button>
+            </div>
+
             <!-- Sync Button -->
-            <button id="btn-sync" onclick="handleSyncClick()" class="ripple mt-3 w-full py-2.5 px-4 rounded-full bg-[#D0BCFF] hover:bg-[#E8DEF8] text-[#381E72] font-google font-semibold text-sm transition-all flex items-center justify-center gap-2 shadow-sm">
+            <button id="btn-sync" onclick="handleSyncClick()" class="ripple mt-2.5 w-full py-2.5 px-4 rounded-full bg-[#D0BCFF] hover:bg-[#E8DEF8] text-[#381E72] font-google font-semibold text-sm transition-all flex items-center justify-center gap-2 shadow-sm">
               <span id="sync-spinner" class="hidden animate-spin inline-block w-4 h-4 border-2 border-[#381E72] border-t-transparent rounded-full"></span>
-              <span id="sync-btn-label">Check Next 7 Days Schedule</span>
+              <span id="sync-btn-label">Check Next 1 Year Schedule</span>
             </button>
           </div>
 
@@ -201,7 +216,7 @@
         <div class="flex items-center justify-between mb-3">
           <div>
             <h3 class="font-google text-base font-semibold text-white flex items-center gap-2">
-              📅 Mock Google Calendar Events (Next 7 Days)
+              📅 Mock Google Calendar Events (Up to 1 Year)
             </h3>
             <p class="text-xs text-slate-400">Simulate calendar events arriving or being canceled to test AutoScheduleEngine</p>
           </div>
@@ -254,14 +269,14 @@
     let simulatedCurrentTime = new Date();
     simulatedCurrentTime.setHours(9, 0, 0, 0); // Start at 9:00 AM
 
-    // Mock Calendar Instances in Android Calendar Provider
+    // Mock Calendar Instances in Android Calendar Provider (including recurring weekly series & long-horizon event)
     let calendarEvents = [
       {
         eventId: 101,
         title: "Sprint Planning & Backlog",
         description: "Review sprint goals, JIRA tickets and assign story points",
         calendarDisplayName: "Work (Google)",
-        startOffsetHours: 4, // 4 hours from now (> 2 hours, will stay in AlarmManager)
+        startOffsetHours: 4, // 4 hours from now (> 2 hours, stays in AlarmManager)
         durationMinutes: 60
       },
       {
@@ -281,23 +296,54 @@
         durationMinutes: 45
       },
       {
-        eventId: 104,
-        title: "Architecture Review Board",
-        description: "Evaluate sync engine failover and storage encryption",
+        eventId: 201,
+        title: "Weekly Team Standup",
+        description: "Recurring engineering sync",
         calendarDisplayName: "Work (Google)",
-        startOffsetHours: 48, // In 2 days
-        durationMinutes: 90
+        startOffsetHours: 48, // +2 days
+        durationMinutes: 30
+      },
+      {
+        eventId: 201,
+        title: "Weekly Team Standup",
+        description: "Recurring engineering sync",
+        calendarDisplayName: "Work (Google)",
+        startOffsetHours: 216, // +9 days
+        durationMinutes: 30
+      },
+      {
+        eventId: 201,
+        title: "Weekly Team Standup",
+        description: "Recurring engineering sync",
+        calendarDisplayName: "Work (Google)",
+        startOffsetHours: 384, // +16 days
+        durationMinutes: 30
+      },
+      {
+        eventId: 301,
+        title: "Annual Health Checkup",
+        description: "Full-year lookahead event (> 6 months)",
+        calendarDisplayName: "Personal",
+        startOffsetHours: 24 * 220, // +220 days (visible in 1 Year, filtered out in 6 Months)
+        durationMinutes: 60
       }
     ];
 
+    // Capture fixed base epoch so time-advancing keeps event start timestamps stable
+    const baseSimulationTime = simulatedCurrentTime.getTime();
+
     // AlarmStore (SharedPreferences Simulation)
+    let selectedLookaheadDays = 365;
     let scheduledAlarms = [];
     let skippedKeys = new Set();
     let systemClockAlarms = []; // Handed off to native Android Clock app
 
-    // Wizard UI State
+    // Wizard UI State (queue-popping, matching MainActivity.kt)
     let reviewQueue = [];
-    let currentIndex = 0;
+    let reviewTotalCount = 0;
+    let reviewProcessedCount = 0;
+    let isEditingSingleAlarm = false;
+    let applyToSeries = false;
     let isSyncing = false;
     let hasCheckedOnce = false;
     let postHandoffCancelTarget = null;
@@ -312,17 +358,46 @@
       return hash & 0x7FFFFFFF;
     }
 
+    function parseEventIdFromKey(instanceKey) {
+      const idx = instanceKey.indexOf('_');
+      return idx > 0 ? instanceKey.slice(0, idx) : null;
+    }
+
     function formatTime(date) {
       return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     }
 
     function formatFullDateTime(date) {
-      return date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' • ' + formatTime(date);
+      return date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) + ' • ' + formatTime(date);
+    }
+
+    function getHorizonLabel() {
+      return selectedLookaheadDays === 365 ? '1 Year' : '6 Months';
     }
 
     function updateSimulationClockHeader() {
       document.getElementById('sim-clock-display').innerText = `Simulated Time: ${formatFullDateTime(simulatedCurrentTime)}`;
       document.getElementById('phone-status-time').innerText = formatTime(simulatedCurrentTime);
+    }
+
+    function updateLookaheadChips() {
+      const c365 = document.getElementById('chip-365');
+      const c180 = document.getElementById('chip-180');
+      const activeClass = 'bg-[#4F378B] text-[#EADDFF] border-[#D0BCFF]';
+      const inactiveClass = 'bg-transparent text-[#CAC4D0] border-[#79747E] hover:bg-[#49454F]/30';
+      c365.className = `px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${selectedLookaheadDays === 365 ? activeClass : inactiveClass}`;
+      c180.className = `px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${selectedLookaheadDays === 180 ? activeClass : inactiveClass}`;
+      if (!isSyncing) {
+        document.getElementById('sync-btn-label').innerText = `Check Next ${getHorizonLabel()} Schedule`;
+      }
+    }
+
+    function setLookaheadDays(days) {
+      if (selectedLookaheadDays === days) return;
+      selectedLookaheadDays = days;
+      updateLookaheadChips();
+      syncAndAutoScheduleDefaults(20);
+      showToast(`Switched lookahead to ${getHorizonLabel()} (${days}d)`);
     }
 
     function showToast(msg) {
@@ -337,13 +412,42 @@
       }, 3200);
     }
 
+    function formatDefaultAlarmDescription(title, beginMillis) {
+      const cleanTitle = (title || '').trim() || '(Untitled Event)';
+      return `${cleanTitle} - ${formatTime(new Date(beginMillis))}`;
+    }
+
+    function escapeHtmlAttr(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function selectInputAll(inputId) {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      el.focus();
+      el.select();
+    }
+
+    function clearInputField(inputId) {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      el.value = '';
+      el.focus();
+    }
+
     // --- Core AutoScheduleEngine & Sync Logic (from AutoScheduleEngine.kt) ---
     function syncAndAutoScheduleDefaults(defaultMinutes = 20) {
       const now = simulatedCurrentTime.getTime();
+      const windowEndMillis = now + (selectedLookaheadDays * 24 * 3600 * 1000);
       const activeCalendarKeys = new Set();
 
       calendarEvents.forEach(ev => {
-        const beginMillis = now + (ev.startOffsetHours * 3600 * 1000);
+        const beginMillis = baseSimulationTime + (ev.startOffsetHours * 3600 * 1000);
+        if (beginMillis <= now || beginMillis > windowEndMillis) return;
         const key = `${ev.eventId}_${beginMillis}`;
         activeCalendarKeys.add(key);
 
@@ -351,11 +455,10 @@
         if (scheduledAlarms.some(a => a.instanceKey === key)) return;
 
         const triggerAtMillis = beginMillis - (defaultMinutes * 60 * 1000);
-        if (triggerAtMillis <= now) return; // past alarm
+        if (triggerAtMillis <= now) return;
 
-        const defaultDesc = ev.description ? `${ev.title} - ${ev.description}` : ev.title;
+        const defaultDesc = formatDefaultAlarmDescription(ev.title, beginMillis);
 
-        // Auto default creation
         const autoAlarm = {
           alarmId: stableAlarmId(key),
           instanceKey: key,
@@ -371,48 +474,76 @@
         };
 
         scheduledAlarms.push(autoAlarm);
-
-        // Check if already within <= 2h window for handoff
         checkHandoffForAlarm(autoAlarm, false);
       });
 
-      // Active Reconciliation: remove alarms for deleted events (if not pushed to clock)
-      const initialCount = scheduledAlarms.length;
+      // Active Reconciliation: remove un-pushed deleted events in window or unreviewed auto-defaults outside window
       scheduledAlarms = scheduledAlarms.filter(a => {
-        if (!a.pushedToSystemClock && !activeCalendarKeys.has(a.instanceKey)) {
-          return false; // Reconciled / deleted
-        }
+        if (a.pushedToSystemClock) return true;
+        if (a.eventStartMillis <= windowEndMillis && !activeCalendarKeys.has(a.instanceKey)) return false;
+        if (!a.isReviewedByUser && a.eventStartMillis > windowEndMillis) return false;
         return true;
       });
 
       scheduledAlarms.sort((a, b) => a.triggerAtMillis - b.triggerAtMillis);
+
+      // Reconcile reviewQueue cleanly without resetting progress
+      if (isEditingSingleAlarm) {
+        const currentKey = reviewQueue[0]?.instanceKey;
+        const refreshed = scheduledAlarms.find(a => a.instanceKey === currentKey && !a.pushedToSystemClock);
+        reviewQueue = refreshed ? [refreshed] : [];
+        if (!refreshed) isEditingSingleAlarm = false;
+      } else {
+        const unreviewedMap = new Map(
+          scheduledAlarms.filter(a => !a.isReviewedByUser && !a.pushedToSystemClock).map(a => [a.instanceKey, a])
+        );
+        reviewQueue = reviewQueue.map(item => unreviewedMap.get(item.instanceKey)).filter(Boolean);
+      }
+
       renderUI();
     }
 
     // 2-hour handoff rule from AlarmScheduler.kt
     function checkHandoffForAlarm(alarm, allowImmediateHandoff) {
       const now = simulatedCurrentTime.getTime();
-      const HANDOFF_LEAD_MILLIS = 2 * 3600 * 1000; // 2 hours
+      const HANDOFF_LEAD_MILLIS = 2 * 3600 * 1000;
       const handoffAtMillis = alarm.triggerAtMillis - HANDOFF_LEAD_MILLIS;
 
-      if (handoffAtMillis <= now && !alarm.pushedToSystemClock) {
+      if (handoffAtMillis <= now && !alarm.pushedToSystemClock && alarm.triggerAtMillis > now) {
         if (allowImmediateHandoff || alarm.isReviewedByUser) {
-          // Hand off to system Clock app
           alarm.pushedToSystemClock = true;
+          const fallbackLabel = alarm.customDescription || formatDefaultAlarmDescription(alarm.eventTitle, alarm.eventStartMillis);
           systemClockAlarms.push({
             id: alarm.alarmId,
-            title: alarm.customDescription || alarm.eventTitle,
+            title: fallbackLabel,
             triggerTime: new Date(alarm.triggerAtMillis),
-            label: alarm.customDescription
+            label: fallbackLabel
           });
           showToast(`Alarm dispatched to Android Clock (${formatTime(new Date(alarm.triggerAtMillis))})`);
         }
       }
     }
 
+    function getSameSeriesUpcoming(currentAlarm) {
+      if (isEditingSingleAlarm || !currentAlarm) return [];
+      const eventId = parseEventIdFromKey(currentAlarm.instanceKey);
+      if (!eventId) return [];
+      return reviewQueue.filter(item => parseEventIdFromKey(item.instanceKey) === eventId);
+    }
+
+    function removeFromReviewQueue(keysSet, advanceProgress) {
+      const before = reviewQueue.length;
+      reviewQueue = reviewQueue.filter(item => !keysSet.has(item.instanceKey));
+      const removed = before - reviewQueue.length;
+      if (advanceProgress && removed > 0) reviewProcessedCount += removed;
+      if (isEditingSingleAlarm && reviewQueue.length === 0) isEditingSingleAlarm = false;
+      applyToSeries = false;
+    }
+
     // --- Compose UI Rendering ---
     function renderUI() {
       updateSimulationClockHeader();
+      updateLookaheadChips();
       renderWizardCard();
       renderAlarmList();
       renderMockCalendarList();
@@ -421,15 +552,20 @@
 
     function renderWizardCard() {
       const container = document.getElementById('wizard-container');
-      const currentAlarm = reviewQueue[currentIndex];
+      const currentAlarm = reviewQueue[0];
 
       if (currentAlarm) {
         const eventStart = new Date(currentAlarm.eventStartMillis);
+        const seriesMatches = getSameSeriesUpcoming(currentAlarm);
+        const seriesCount = seriesMatches.length;
+        const safeTotal = Math.max(reviewTotalCount, 1);
+        const safePos = Math.min(reviewProcessedCount + 1, safeTotal);
+
         container.innerHTML = `
           <div class="bg-[#2B2930] rounded-[24px] p-4 border border-[#49454F]/50 shadow-md flex flex-col gap-3">
             <div class="flex items-center justify-between text-xs text-[#D0BCFF] font-medium">
-              <span>Review ${currentIndex + 1} of ${reviewQueue.length} • ${currentAlarm.calendarDisplayName}</span>
-              <span class="px-2 py-0.5 rounded-full bg-[#381E72] text-[11px] text-[#EADDFF]">Wizard</span>
+              <span>Review ${safePos} of ${safeTotal} • ${currentAlarm.calendarDisplayName}</span>
+              <span class="px-2 py-0.5 rounded-full bg-[#381E72] text-[11px] text-[#EADDFF]">${isEditingSingleAlarm ? 'Edit' : 'Wizard'}</span>
             </div>
             
             <div>
@@ -440,24 +576,41 @@
 
             <div class="space-y-2 mt-1">
               <div>
-                <label class="block text-[11px] text-[#CAC4D0] mb-1 font-medium">Alarm minutes before event</label>
-                <input id="input-minutes" type="number" min="1" max="1440" value="${currentAlarm.minutesBefore}"
-                  class="w-full bg-[#1D1B20] border border-[#49454F] focus:border-[#D0BCFF] rounded-xl px-3 py-2 text-sm text-white outline-none transition" />
+                <div class="flex items-center justify-between mb-1">
+                  <label for="input-minutes" class="text-[11px] text-[#CAC4D0] font-medium">Alarm minutes before event</label>
+                  <button type="button" onclick="clearInputField('input-minutes')" class="text-[11px] text-[#D0BCFF] hover:text-[#E8DEF8] font-medium">Clear</button>
+                </div>
+                <input id="input-minutes" type="number" min="0" max="10080" value="${escapeHtmlAttr(currentAlarm.minutesBefore)}"
+                  class="select-text w-full bg-[#1D1B20] border border-[#49454F] focus:border-[#D0BCFF] rounded-xl px-3 py-2 text-sm text-white outline-none transition" />
               </div>
 
               <div>
-                <label class="block text-[11px] text-[#CAC4D0] mb-1 font-medium">Alarm description / Clock label</label>
-                <input id="input-desc" type="text" value="${currentAlarm.customDescription}"
-                  class="w-full bg-[#1D1B20] border border-[#49454F] focus:border-[#D0BCFF] rounded-xl px-3 py-2 text-sm text-white outline-none transition" />
+                <div class="flex items-center justify-between mb-1">
+                  <label for="input-desc" class="text-[11px] text-[#CAC4D0] font-medium">Alarm description / Clock label</label>
+                  <div class="flex items-center gap-2.5">
+                    <button type="button" onclick="selectInputAll('input-desc')" class="text-[11px] text-[#D0BCFF] hover:text-[#E8DEF8] font-medium">Select All</button>
+                    <button type="button" onclick="clearInputField('input-desc')" class="text-[11px] text-[#D0BCFF] hover:text-[#E8DEF8] font-medium">Clear</button>
+                  </div>
+                </div>
+                <input id="input-desc" type="text" value="${escapeHtmlAttr(currentAlarm.customDescription)}"
+                  class="select-text w-full bg-[#1D1B20] border border-[#49454F] focus:border-[#D0BCFF] rounded-xl px-3 py-2 text-sm text-white outline-none transition" />
               </div>
             </div>
 
+            ${seriesCount > 1 ? `
+              <label class="flex items-center gap-2 text-[11px] text-[#E6E1E5] cursor-pointer select-none">
+                <input id="checkbox-series" type="checkbox" ${applyToSeries ? 'checked' : ''} onchange="toggleApplyToSeries(this.checked)"
+                  class="accent-[#D0BCFF] w-4 h-4 rounded" />
+                <span>Apply to all ${seriesCount} upcoming occurrences of this recurring event</span>
+              </label>
+            ` : ''}
+
             <div class="grid grid-cols-2 gap-2 mt-2">
-              <button onclick="handleSkipCurrent()" class="ripple py-2 px-3 rounded-full border border-[#79747E] text-xs font-semibold text-[#CAC4D0] hover:bg-[#49454F]/20 transition">
-                Skip / Remove
+              <button id="btn-skip-wizard" onclick="handleSkipCurrent()" class="ripple py-2 px-3 rounded-full border border-[#79747E] text-xs font-semibold text-[#CAC4D0] hover:bg-[#49454F]/20 transition">
+                ${applyToSeries && seriesCount > 1 ? `Skip All (${seriesCount})` : 'Skip / Remove'}
               </button>
-              <button onclick="handleSaveCurrent()" class="ripple py-2 px-3 rounded-full bg-[#D0BCFF] text-[#381E72] text-xs font-semibold hover:bg-[#E8DEF8] transition shadow-sm">
-                Save Alarm
+              <button id="btn-save-wizard" onclick="handleSaveCurrent()" class="ripple py-2 px-3 rounded-full bg-[#D0BCFF] text-[#381E72] text-xs font-semibold hover:bg-[#E8DEF8] transition shadow-sm">
+                ${applyToSeries && seriesCount > 1 ? `Save All (${seriesCount})` : 'Save Alarm'}
               </button>
             </div>
           </div>
@@ -466,16 +619,26 @@
         container.innerHTML = `
           <div class="bg-[#2B2930]/80 rounded-[20px] p-4 border border-[#49454F]/40 text-center">
             <span class="text-2xl">✨</span>
-            <p class="text-xs font-medium text-[#E6E1E5] mt-1">All upcoming events for the next 7 days have been reviewed.</p>
+            <p class="text-xs font-medium text-[#E6E1E5] mt-1">All upcoming events for the selected lookahead horizon have been reviewed.</p>
           </div>
         `;
       } else {
         container.innerHTML = `
           <div class="bg-[#2B2930]/50 rounded-[20px] p-4 border border-[#49454F]/30 text-center">
-            <p class="text-xs text-[#CAC4D0]">Tap "Check Next 7 Days Schedule" above to discover events & initiate review.</p>
+            <p class="text-xs text-[#CAC4D0]">Tap "Check Next ${getHorizonLabel()} Schedule" above to discover events & initiate review.</p>
           </div>
         `;
       }
+    }
+
+    function toggleApplyToSeries(checked) {
+      applyToSeries = checked;
+      const currentAlarm = reviewQueue[0];
+      const seriesCount = getSameSeriesUpcoming(currentAlarm).length;
+      const skipBtn = document.getElementById('btn-skip-wizard');
+      const saveBtn = document.getElementById('btn-save-wizard');
+      if (skipBtn) skipBtn.innerText = checked && seriesCount > 1 ? `Skip All (${seriesCount})` : 'Skip / Remove';
+      if (saveBtn) saveBtn.innerText = checked && seriesCount > 1 ? `Save All (${seriesCount})` : 'Save Alarm';
     }
 
     function renderAlarmList() {
@@ -541,9 +704,10 @@
       const now = simulatedCurrentTime.getTime();
 
       container.innerHTML = calendarEvents.map((ev, index) => {
-        const beginMillis = now + (ev.startOffsetHours * 3600 * 1000);
+        const beginMillis = baseSimulationTime + (ev.startOffsetHours * 3600 * 1000);
         const startDate = new Date(beginMillis);
-        const isPast = beginMillis <= now;
+        const hoursLeft = Math.round((beginMillis - now) / 3600000);
+        const offsetText = hoursLeft > 24 ? `+${Math.round(hoursLeft / 24)}d` : (hoursLeft > 0 ? `+${hoursLeft}h` : 'Passed');
 
         return `
           <div class="bg-slate-900/80 border border-slate-700/80 rounded-xl p-2.5 flex items-center justify-between gap-3 text-xs">
@@ -552,7 +716,7 @@
                 <span class="font-semibold text-white truncate">${ev.title}</span>
                 <span class="text-[10px] px-1.5 rounded bg-slate-800 text-slate-400 border border-slate-700">${ev.calendarDisplayName}</span>
               </div>
-              <p class="text-slate-400 text-[11px] mt-0.5">Starts: ${formatFullDateTime(startDate)} (${ev.startOffsetHours > 0 ? `+${ev.startOffsetHours}h` : 'Passed'})</p>
+              <p class="text-slate-400 text-[11px] mt-0.5">Starts: ${formatFullDateTime(startDate)} (${offsetText})</p>
             </div>
             <button onclick="deleteCalendarEvent(${index})" class="px-2 py-1 rounded bg-red-950/40 hover:bg-red-900/60 text-red-300 border border-red-800/40 text-[11px] transition">
               Delete
@@ -598,30 +762,71 @@
 
       setTimeout(() => {
         syncAndAutoScheduleDefaults(20);
-        reviewQueue = scheduledAlarms.filter(a => !a.isReviewedByUser);
-        currentIndex = 0;
+        const unreviewed = scheduledAlarms.filter(a => !a.isReviewedByUser && !a.pushedToSystemClock);
+        reviewQueue = unreviewed;
+        reviewTotalCount = unreviewed.length;
+        reviewProcessedCount = 0;
+        isEditingSingleAlarm = false;
+        applyToSeries = false;
         hasCheckedOnce = true;
         isSyncing = false;
         document.getElementById('sync-spinner').classList.add('hidden');
-        document.getElementById('sync-btn-label').innerText = 'Check Next 7 Days Schedule';
-        showToast(`Discovered ${calendarEvents.length} events, updated alarms`);
+        document.getElementById('sync-btn-label').innerText = `Check Next ${getHorizonLabel()} Schedule`;
+        showToast(`Discovered ${scheduledAlarms.length} alarms for next ${getHorizonLabel()}`);
         renderUI();
-      }, 800);
+      }, 600);
     }
 
     function handleSaveCurrent() {
-      const current = reviewQueue[currentIndex];
+      const current = reviewQueue[0];
       if (!current) return;
 
       const minInput = document.getElementById('input-minutes');
       const descInput = document.getElementById('input-desc');
-      const minutes = parseInt(minInput.value, 10) || 20;
-      const customDesc = descInput.value.trim() || current.eventTitle;
+      const rawMinutes = minInput.value.trim();
+      let minutes = 20;
+      if (rawMinutes !== '') {
+        const parsed = parseInt(rawMinutes, 10);
+        if (isNaN(parsed) || parsed < 0 || parsed > 10080) {
+          showToast('Enter a number between 0 and 10080 minutes.');
+          return;
+        }
+        minutes = parsed;
+      }
+      const currentDefaultDesc = formatDefaultAlarmDescription(current.eventTitle, current.eventStartMillis);
+      const typedDesc = descInput.value.trim();
+      const customDesc = typedDesc || currentDefaultDesc;
+      const now = simulatedCurrentTime.getTime();
+      const seriesMatches = getSameSeriesUpcoming(current);
+
+      if (applyToSeries && seriesMatches.length > 1) {
+        const usePerOccurrenceDefault = !typedDesc || typedDesc === currentDefaultDesc;
+        const updatedBatch = seriesMatches.filter(match => (match.eventStartMillis - minutes * 60000) > now);
+        if (updatedBatch.length === 0) {
+          showToast('All series alarms are in the past.');
+          return;
+        }
+        let launchedImmediate = false;
+        updatedBatch.forEach(match => {
+          match.minutesBefore = minutes;
+          match.customDescription = usePerOccurrenceDefault
+            ? formatDefaultAlarmDescription(match.eventTitle, match.eventStartMillis)
+            : typedDesc;
+          match.triggerAtMillis = match.eventStartMillis - (minutes * 60000);
+          match.isReviewedByUser = true;
+          const isImminent = (match.triggerAtMillis - 2 * 3600000) <= now;
+          if (isImminent && !launchedImmediate) {
+            launchedImmediate = true;
+            checkHandoffForAlarm(match, true);
+          }
+        });
+        removeFromReviewQueue(new Set(seriesMatches.map(m => m.instanceKey)), true);
+        showToast(`Saved ${updatedBatch.length} occurrences (${minutes}m before)`);
+        renderUI();
+        return;
+      }
 
       const newTrigger = current.eventStartMillis - (minutes * 60 * 1000);
-      const now = simulatedCurrentTime.getTime();
-
-      // Guard check from MainActivity.kt:
       if (newTrigger <= now) {
         showToast('Alarm time is in the past. Use fewer minutes before.');
         return;
@@ -632,22 +837,32 @@
       current.triggerAtMillis = newTrigger;
       current.isReviewedByUser = true;
 
-      // Handoff verification
       checkHandoffForAlarm(current, true);
+      removeFromReviewQueue(new Set([current.instanceKey]), true);
 
       showToast(`Saved alarm (${minutes}m before)`);
-      currentIndex++;
       renderUI();
     }
 
     function handleSkipCurrent() {
-      const current = reviewQueue[currentIndex];
+      const current = reviewQueue[0];
       if (!current) return;
+
+      const seriesMatches = getSameSeriesUpcoming(current);
+      if (applyToSeries && seriesMatches.length > 1) {
+        const keys = new Set(seriesMatches.map(m => m.instanceKey));
+        keys.forEach(k => skippedKeys.add(k));
+        scheduledAlarms = scheduledAlarms.filter(a => !(keys.has(a.instanceKey) && !a.pushedToSystemClock));
+        removeFromReviewQueue(keys, true);
+        showToast(`Skipped ${keys.size} occurrences of recurring event`);
+        renderUI();
+        return;
+      }
 
       skippedKeys.add(current.instanceKey);
       scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== current.instanceKey);
+      removeFromReviewQueue(new Set([current.instanceKey]), true);
       showToast(`Skipped alarm for "${current.eventTitle}"`);
-      currentIndex++;
       renderUI();
     }
 
@@ -655,7 +870,10 @@
       const target = scheduledAlarms.find(a => a.instanceKey === instanceKey);
       if (target) {
         reviewQueue = [target];
-        currentIndex = 0;
+        reviewTotalCount = 1;
+        reviewProcessedCount = 0;
+        isEditingSingleAlarm = true;
+        applyToSeries = false;
         renderUI();
         document.getElementById('compose-scrollable').scrollTo({ top: 0, behavior: 'smooth' });
       }
@@ -666,7 +884,6 @@
       if (!alarm) return;
 
       if (alarm.pushedToSystemClock) {
-        // Post-handoff warning dialog (from MainActivity.kt)
         postHandoffCancelTarget = alarm;
         document.getElementById('dialog-desc').innerText =
           `This alarm (${alarm.eventTitle}) was already handed off to the Android Clock app. Android does not allow third-party apps to delete system Clock alarms automatically. Open the Clock app to turn it off, or remove it from this list.`;
@@ -674,6 +891,7 @@
       } else {
         skippedKeys.add(alarm.instanceKey);
         scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== instanceKey);
+        removeFromReviewQueue(new Set([instanceKey]), false);
         showToast(`Canceled alarm for "${alarm.eventTitle}"`);
         renderUI();
       }
@@ -681,8 +899,10 @@
 
     function confirmDialogClockOpen() {
       if (postHandoffCancelTarget) {
-        skippedKeys.add(postHandoffCancelTarget.instanceKey);
-        scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== postHandoffCancelTarget.instanceKey);
+        const key = postHandoffCancelTarget.instanceKey;
+        skippedKeys.add(key);
+        scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== key);
+        removeFromReviewQueue(new Set([key]), false);
         closeDialog();
         showToast('Opened Clock app (simulated) & removed alarm');
         renderUI();
@@ -691,8 +911,10 @@
 
     function confirmDialogRemoveOnly() {
       if (postHandoffCancelTarget) {
-        skippedKeys.add(postHandoffCancelTarget.instanceKey);
-        scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== postHandoffCancelTarget.instanceKey);
+        const key = postHandoffCancelTarget.instanceKey;
+        skippedKeys.add(key);
+        scheduledAlarms = scheduledAlarms.filter(a => a.instanceKey !== key);
+        removeFromReviewQueue(new Set([key]), false);
         closeDialog();
         showToast('Removed alarm from list only');
         renderUI();
@@ -712,7 +934,6 @@
     // Time Travel helper
     function advanceTime(minutes) {
       simulatedCurrentTime = new Date(simulatedCurrentTime.getTime() + minutes * 60 * 1000);
-      // Run automatic 2h handoff check on active alarms
       scheduledAlarms.forEach(a => checkHandoffForAlarm(a, false));
       renderUI();
       showToast(`Fast-forwarded +${minutes >= 60 ? (minutes/60) + 'h' : minutes + 'm'}`);
@@ -727,7 +948,7 @@
         "Weekly Team Retrospective"
       ];
       const randomTitle = titles[Math.floor(Math.random() * titles.length)];
-      const randomOffset = Math.floor(Math.random() * 48) + 2; // 2 to 50 hours ahead
+      const randomOffset = Math.floor(Math.random() * 48) + 2;
 
       calendarEvents.push({
         eventId: Date.now(),
@@ -748,15 +969,18 @@
     }
 
     function resetSimulation() {
-      simulatedCurrentTime = new Date();
-      simulatedCurrentTime.setHours(9, 0, 0, 0);
+      simulatedCurrentTime = new Date(baseSimulationTime);
+      selectedLookaheadDays = 365;
       scheduledAlarms = [];
       skippedKeys = new Set();
       systemClockAlarms = [];
       reviewQueue = [];
-      currentIndex = 0;
+      reviewTotalCount = 0;
+      reviewProcessedCount = 0;
+      isEditingSingleAlarm = false;
+      applyToSeries = false;
       hasCheckedOnce = false;
-      renderUI();
+      syncAndAutoScheduleDefaults(20);
       showToast('Simulation reset to default state');
     }
 

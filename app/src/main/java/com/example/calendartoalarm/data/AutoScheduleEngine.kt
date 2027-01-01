@@ -38,31 +38,52 @@ class AutoScheduleEngine(private val context: Context) {
         val activeKeys = upcomingEvents.map { it.instanceKey }.toSet()
 
         // Active Reconciliation across the full lookahead window:
-        // Cancel pending handoffs and remove alarms for events deleted, declined, or rescheduled
+        // Cancel alarms for events deleted, declined, hidden, or rescheduled (preserving active snoozes).
+        // Also clear unreviewed auto-defaults beyond windowEndMillis when lookahead is narrowed (e.g. 1y -> 6m).
         val windowEndMillis = now + TimeUnit.DAYS.toMillis(activeLookaheadDays)
         for (stored in store.getAlarms()) {
-            if (!stored.pushedToSystemClock && stored.eventStartMillis <= windowEndMillis) {
-                if (stored.instanceKey !in activeKeys) {
-                    scheduler.cancelPendingHandoff(stored.alarmId)
-                    store.removeAlarmById(stored.alarmId)
-                }
+            if (stored.isSnoozed && stored.triggerAtMillis > now) continue
+            val removedInWindow = stored.eventStartMillis <= windowEndMillis && stored.instanceKey !in activeKeys
+            val unreviewedOutsideWindow = !stored.isReviewedByUser && stored.eventStartMillis > windowEndMillis
+            if (removedInWindow || unreviewedOutsideWindow) {
+                scheduler.cancelAlarm(stored.alarmId)
+                store.removeAlarmById(stored.alarmId)
             }
         }
 
-        // Auto-create default alarms for newly discovered events across the entire horizon
-        val newAlarms = mutableListOf<ScheduledAlarm>()
+        // Auto-create default alarms for newly discovered events across the entire horizon,
+        // and refresh unreviewed non-snoozed alarms if title, calendar, notes, or default label changed.
+        val seenInPass = mutableSetOf<String>()
+        val alarmsToSave = mutableListOf<ScheduledAlarm>()
         for (event in upcomingEvents) {
             if (event.instanceKey in skippedKeys) continue
-            if (event.instanceKey in existingByKey) continue
+            if (!seenInPass.add(event.instanceKey)) continue
+
+            val expectedDefaultDesc = AlarmTiming.formatDefaultAlarmDescription(event.title, event.beginMillis)
+            val existing = existingByKey[event.instanceKey]
+            if (existing != null) {
+                if (!existing.isReviewedByUser && !existing.isSnoozed) {
+                    if (
+                        existing.eventTitle != event.title ||
+                        existing.calendarDisplayName != event.calendarDisplayName ||
+                        existing.eventNotes != event.description ||
+                        existing.customDescription != expectedDefaultDesc
+                    ) {
+                        alarmsToSave.add(
+                            existing.copy(
+                                eventTitle = event.title,
+                                calendarDisplayName = event.calendarDisplayName,
+                                eventNotes = event.description,
+                                customDescription = expectedDefaultDesc
+                            )
+                        )
+                    }
+                }
+                continue
+            }
 
             val triggerAt = AlarmTiming.computeTriggerMillis(event.beginMillis, defaultMinutesBefore)
             if (triggerAt <= now) continue
-
-            val defaultDesc = if (event.description.isNotBlank()) {
-                "${event.title} - ${event.description}"
-            } else {
-                event.title
-            }
 
             val autoAlarm = ScheduledAlarm(
                 alarmId = AlarmTiming.stableAlarmId(event.instanceKey),
@@ -70,34 +91,23 @@ class AutoScheduleEngine(private val context: Context) {
                 eventTitle = event.title,
                 calendarDisplayName = event.calendarDisplayName,
                 eventNotes = event.description,
-                customDescription = defaultDesc,
+                customDescription = expectedDefaultDesc,
                 eventStartMillis = event.beginMillis,
                 minutesBefore = defaultMinutesBefore,
                 triggerAtMillis = triggerAt,
                 isReviewedByUser = false,
-                pushedToSystemClock = false
+                isSnoozed = false
             )
-            newAlarms.add(autoAlarm)
+            alarmsToSave.add(autoAlarm)
         }
 
-        if (newAlarms.isNotEmpty()) {
-            store.saveOrUpdateAlarmsBatch(newAlarms)
+        if (alarmsToSave.isNotEmpty()) {
+            store.saveOrUpdateAlarmsBatch(alarmsToSave)
         }
 
         // Section 9.2: Rolling 30-Day OS Registration Horizon
-        // Ensure that up to the nearest 100 upcoming un-pushed alarms within 30 days
-        // are actively registered in AlarmManager.
-        val upcomingAlarmsWithinHorizon = store.getAlarms()
-            .filter { !it.pushedToSystemClock && it.triggerAtMillis > now }
-            .filter { AlarmTiming.isWithinActiveOsHorizon(AlarmTiming.computeHandoffMillis(it.triggerAtMillis), now) }
-            .take(AlarmTiming.MAX_ACTIVE_OS_ALARMS)
-
-        for (alarm in upcomingAlarmsWithinHorizon) {
-            scheduler.scheduleOrHandoff(
-                alarm = alarm,
-                allowImmediateClockLaunch = false
-            )
-        }
+        // Ensure up to the nearest 100 upcoming alarms within 30 days are registered in AlarmManager.
+        scheduler.rescheduleUpcomingAlarms(store.getAlarms(), now)
     }
 
     companion object {

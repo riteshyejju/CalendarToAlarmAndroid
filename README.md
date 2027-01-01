@@ -1,6 +1,6 @@
 # Calendar To Alarm (Android)
 
-An Android application written in **Kotlin** and **Jetpack Compose** that reads upcoming events from the device's Google Calendar and schedules corresponding alarms in the native Android Clock application across **6-month (180-day) or 1-year (365-day)** horizons.
+An Android application written in **Kotlin** and **Jetpack Compose** that reads upcoming events from the device's Google Calendar and schedules exact alarms directly inside the app via `AlarmManager.setAlarmClock` across **6-month (180-day) or 1-year (365-day)** horizons.
 
 Developed using the **Elephant-Goldfish Model (EGM)** specification-driven development workflow.
 
@@ -18,18 +18,20 @@ Google Calendar (Cloud)
  AutoScheduleEngine ────► AlarmStore (Full-Horizon SharedPreferences JSON, synchronized)
          │                       │
          ▼                       ▼
-   AlarmScheduler ◄───── MainActivity (1-by-1 Review Wizard & Series-Level Recurrence Batching)
+   AlarmScheduler ◄───── MainActivity (1-by-1 Review Wizard, Series Batching & Test Ring)
          │
-         ├─ [Handoff > 30 days away] ───────► Stored in AlarmStore (Promoted into OS as horizon nears)
+         ├─ [Trigger > 30 days away] ──► Stored in AlarmStore (Auto-activated at 30d)
          │
-         ├─ [Handoff <= 30 days away] ──────► AlarmManager.setExactAndAllowWhileIdle (Max 100 OS alarms)
-         │                                           │
-         │                                           ▼ (At triggerAtMillis - 2 hours)
-         └─ [Handoff <= 2h & user review] ──► ClockHandoffActivity
-                                                     │
-                                                     ▼
-                                      AlarmClock.ACTION_SET_ALARM
-                                      (Native Android Clock App)
+         └─ [Trigger <= 30 days away] ─► AlarmManager.setAlarmClock (Max 100 OS alarms)
+                                                 │
+                                                 ▼ (At exact triggerAtMillis)
+                                           AlarmReceiver
+                                                 │
+                                                 ▼
+                                       AlarmRingingService (Audio + Vibration + Wake Lock)
+                                                 │
+                                                 ▼
+                                       AlarmRingingActivity (Dismiss / Snooze 5m or 10m)
 ```
 
 ## Key Mechanisms
@@ -42,11 +44,11 @@ Google Calendar (Cloud)
 3. **Series-Level Recurrence Batching**:
    - Detects recurring events with multiple occurrences in the review queue.
    - "Apply to all N occurrences" checkbox allows saving or skipping an entire meeting series with a single tap.
-4. **Deferred Native Clock Handoff**:
-   - Events > 2 hours away are held in `AlarmManager` so lead times and descriptions remain fully editable.
-   - At 2 hours before the alarm, the alarm is handed off to Android's built-in Clock app via `AlarmClock.ACTION_SET_ALARM`.
+4. **Built-In Exact Alarm Ringer**:
+   - Schedules alarms for any future date directly inside Calendar To Alarm via `AlarmManager.setAlarmClock` without relying on the external Clock app's 24-hour intent limit.
+   - Rings with looping `USAGE_ALARM` audio, vibration, lockscreen full-screen Dismiss / Snooze (5m / 10m) UI, notification controls, and 10-minute auto-silence with missed-alarm alerts.
 5. **Active Reconciliation**:
-   - Alarms for events deleted, rescheduled, or declined in Google Calendar are automatically canceled and removed.
+   - Alarms for events deleted, rescheduled, or declined in Google Calendar are automatically canceled and removed (while active snoozes are preserved until they ring).
 
 ---
 
@@ -57,35 +59,69 @@ CalendarToAlarmAndroid/
 ├── settings.gradle.kts
 ├── build.gradle.kts
 ├── gradle.properties
-├── gradle/wrapper/gradle-wrapper.properties
-├── CODING_INSTRUCTIONS.md               # Technical Specification (Sections 1-9)
-├── implementation_readiness_report.md  # EGM Goldfish Review Report
-├── 2026-11-08_DRIFT_REPORT.md          # EGM Drift Verification Report
+├── gradlew / gradlew.bat
+├── gradle/wrapper/
+├── README.md
+├── CONTRIBUTING.md                       # Contribution guide & testing checklist
+├── LICENSE                               # MIT License
 └── app/
     ├── build.gradle.kts
+    ├── proguard-rules.pro
     └── src/
         ├── main/
         │   ├── AndroidManifest.xml
+        │   ├── res/                      # Launcher icons, notification icon, strings
         │   └── java/com/example/calendartoalarm/
-        │       ├── model/              # Domain entities, horizons, & ID/timing arithmetic
-        │       ├── data/               # Calendar provider (180d/365d), storage, and auto-engine
-        │       ├── alarm/              # AlarmManager scheduler, activity, and receiver
-        │       └── ui/                 # Jetpack Compose UI, lookahead chips & series review wizard
+        │       ├── model/                # Domain entities, horizons, & ID/timing arithmetic
+        │       ├── data/                 # Calendar provider (180d/365d), storage, and auto-engine
+        │       ├── alarm/                # setAlarmClock scheduler, ringing service/UI, receivers, sync worker
+        │       └── ui/                   # Jetpack Compose UI, lookahead chips, review wizard & Test Ring
         └── test/
             └── java/com/example/calendartoalarm/
-                └── AlarmLogicTest.kt   # Unit tests for ID hashing, horizons, series, and JSON
+                └── AlarmLogicTest.kt     # JVM unit tests for ID hashing, horizons, snooze, migrations, and JSON
 ```
+
+---
+
+## Permissions & Device Setup
+
+When testing on an Android device (API 26–34+):
+- **Calendar (`READ_CALENDAR`)** — Required to read upcoming synced Google Calendar events.
+- **Exact Alarms (`USE_EXACT_ALARM` / `SCHEDULE_EXACT_ALARM`)** — Required so alarms ring at exact times via `AlarmManager.setAlarmClock`.
+- **Notifications (`POST_NOTIFICATIONS`, Android 13+)** — Shows Dismiss / Snooze controls and missed-alarm alerts.
+- **Full-Screen Alerts (`USE_FULL_SCREEN_INTENT`, Android 14+)** — Allows ringing alarms to appear over the lock screen.
+
+Tap **Test Ring** in the top-right corner of the app to verify audio, vibration, and the full-screen Dismiss screen immediately.
 
 ---
 
 ## Build & Test Instructions
 
-Prerequisites: Android SDK (API 34, Build Tools 34.0.0, JDK 17).
+Prerequisites: **Android SDK** (API 34, Build Tools 34.0.0) and **JDK 17**.
 
 ```bash
-# Verify build
+# Build debug APK
 ./gradlew assembleDebug
 
-# Run unit tests
+# Build minified release APK (app/build/outputs/apk/release/app-release.apk)
+./gradlew assembleRelease
+
+# Run JVM unit tests
 ./gradlew testDebugUnitTest
+
+# Run Android Lint
+./gradlew lintDebug
+
+# Install release APK on a connected device via ADB
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
+
+---
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, architecture guidelines, testing requirements, and pull request instructions.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
